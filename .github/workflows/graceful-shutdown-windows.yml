@@ -44,7 +44,7 @@ jobs:
     steps:
       - name: Support longpaths on Windows
         working-directory: .
-        run: git config --global core.longpaths true
+        run: git config --global core.longpaths true && git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: src
