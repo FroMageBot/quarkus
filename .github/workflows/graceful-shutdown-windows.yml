@@ -1,0 +1,87 @@
+# TEMPORARY: runs only GracefulShutdownFilterTest (and a probe that repeats its HTTP/2 scenario) on Windows,
+# several times, for 3 variants of GracefulShutdownFilter, to investigate its flakiness.
+# Not meant to be merged.
+name: GracefulShutdown Windows
+
+on:
+  push:
+    branches:
+      - 'ci/drain-test-windows-only'
+    paths:
+      - '.github/workflows/graceful-shutdown-windows.yml'
+      - '.github/patches/**'
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: 'Number of times the tests are run'
+        default: '15'
+
+permissions:
+  contents: read
+
+env:
+  LANG: en_US.UTF-8
+  MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
+  MODULE: extensions/vertx-http/deployment
+  MAVEN_OPTS: -Xmx2g
+  TEST_ARGS: -e -B --settings .github/mvn-settings.xml -Dformat.skip -Denforcer.skip -DskipDocs -Dforbiddenapis.skip -DskipExtensionValidation -DskipCodestartValidation -Dscalpel.enabled=false -Dscan=false
+
+defaults:
+  run:
+    shell: bash
+    working-directory: src
+
+jobs:
+  graceful-shutdown:
+    name: GracefulShutdownFilter ${{ matrix.variant }} (JDK 21, Windows)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # baseline: the code of main; the others apply the patch of .github/patches on GracefulShutdownFilter
+        variant: [baseline, ping-only, two-goaway]
+    steps:
+      - name: Support longpaths on Windows
+        working-directory: .
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: src
+      - name: Apply the ${{ matrix.variant }} variant
+        if: matrix.variant != 'baseline'
+        run: git apply --verbose .github/patches/shutdown-${{ matrix.variant }}.patch
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Build the module and its dependencies
+        run: mvn $TEST_ARGS -Dquickly -DskipTests -Dno-format -pl $MODULE -am install
+      - name: Run the tests
+        run: |
+          repeat="${{ github.event.inputs.repeat || '15' }}"
+          mkdir -p ../logs
+          failures=0
+          for i in $(seq 1 "$repeat"); do
+            echo "::group::run $i/$repeat"
+            if mvn $TEST_ARGS -pl $MODULE test -Dtest='GracefulShutdownFilterTest,GracefulShutdownRaceProbeTest' -Dsurefire.failIfNoSpecifiedTests=false > "../logs/run-$i.log" 2>&1; then
+              echo "run $i: PASSED"
+            else
+              echo "run $i: FAILED"
+              failures=$((failures + 1))
+              grep -E "Tests run:|FAIL|Exception|PROBE RESULT" "../logs/run-$i.log" | head -20 || true
+            fi
+            grep "PROBE RESULT" "../logs/run-$i.log" || true
+            cp -r "$MODULE/target/surefire-reports" "../logs/surefire-reports-$i" 2>/dev/null || true
+            echo "::endgroup::"
+          done
+          echo "failed in $failures out of $repeat runs"
+          echo "### GracefulShutdownFilter ${{ matrix.variant }}: failed in $failures out of $repeat runs" >> "$GITHUB_STEP_SUMMARY"
+          [ "$failures" -eq 0 ]
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ matrix.variant }}
+          path: logs

@@ -1,0 +1,67 @@
+diff --git a/extensions/vertx-http/runtime/src/main/java/io/quarkus/vertx/http/runtime/filters/GracefulShutdownFilter.java b/extensions/vertx-http/runtime/src/main/java/io/quarkus/vertx/http/runtime/filters/GracefulShutdownFilter.java
+index 581fe3a2835..fda07e54920 100644
+--- a/extensions/vertx-http/runtime/src/main/java/io/quarkus/vertx/http/runtime/filters/GracefulShutdownFilter.java
++++ b/extensions/vertx-http/runtime/src/main/java/io/quarkus/vertx/http/runtime/filters/GracefulShutdownFilter.java
+@@ -12,6 +12,7 @@
+ import io.netty.handler.codec.http.HttpHeaderNames;
+ import io.quarkus.runtime.shutdown.ShutdownListener;
+ import io.vertx.core.Handler;
++import io.vertx.core.buffer.Buffer;
+ import io.vertx.core.http.HttpConnection;
+ import io.vertx.core.http.HttpServerRequest;
+ import io.vertx.core.http.HttpVersion;
+@@ -91,25 +92,44 @@ private void sendGoAwayForHttp2(HttpConnection connection, String userAgent) {
+             return;
+         }
+ 
+-        // GO_AWAY + 0 (NO_ERROR) = graceful shutdown; client will stop creating new streams on this connection
+-        connection.goAway(0);
+-
+-        // Do not do a connection shutdown as OpenJDK 21.0.9 has problems and reports an "EOF reached while reading"
+-        // when the connection close is received while messages are processed asynchronously which might take a while.
++        // Do not do a connection shutdown for the JDK client as OpenJDK 21.0.9 has problems and reports an
++        // "EOF reached while reading" when the connection close is received while messages are processed
++        // asynchronously which might take a while.
+         // See Http2Connection.Http2TubeSubscriber#onComplete()
+         // Problem persists in OpenJDK 25.0.1
+-        // A workaround could be to add a delay here, but for now no vertx instance is at hand to set a timer.
+         // Tracked in upstream issue https://bugs.openjdk.org/browse/JDK-8374534
+         if (userAgent != null && userAgent.startsWith("Java-http-client/")) {
++            // GO_AWAY + 0 (NO_ERROR) = graceful shutdown; client will stop creating new streams on this connection
++            connection.goAway(0);
+             return;
+         }
+ 
+-        // Be explicit about the timeout we use so we don't rely on the underlying default
+-        // This value is not configurable on purpose:
+-        // see https://github.com/quarkusio/quarkus/issues/53320#issuecomment-4182826448 for details
+-        connection.shutdown(30, TimeUnit.SECONDS);
++        // Two step graceful shutdown, as recommended by RFC 9113, section 6.8:
++        // 1. A first GOAWAY with the maximum stream identifier tells the client to stop creating new streams,
++        //    without rejecting the ones it may already have sent.
++        // 2. A PING is then acknowledged by the client only after it has read everything we sent before it, and the
++        //    streams it sent before that are known by the server when the acknowledgment is received.
++        // 3. The final GOAWAY carries the identifier of the last stream we process, and the connection is shutdown.
++        // Closing the connection right after the response and a single GOAWAY makes the client see the response,
++        // the GOAWAY and the connection close at once: requests sent in the meantime are reset, and some clients
++        // drop a response they have not consumed yet, or never complete the request.
++        // If the acknowledgment never comes (misbehaving client), the connection is shutdown anyway after
++        // the same timeout as the one used for the shutdown.
++        connection.goAway(0, Integer.MAX_VALUE);
++        connection.ping(Buffer.buffer(new byte[PING_PAYLOAD_SIZE]))
++                .timeout(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)
++                .onComplete(ignored -> {
++                    connection.goAway(0);
++                    connection.shutdown(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
++                });
+     }
+ 
++    private static final int PING_PAYLOAD_SIZE = 8; // required by RFC 9113, section 6.7
++    // Be explicit about the timeout we use so we don't rely on the underlying default
++    // This value is not configurable on purpose:
++    // see https://github.com/quarkusio/quarkus/issues/53320#issuecomment-4182826448 for details
++    private static final long SHUTDOWN_TIMEOUT_SECONDS = 30;
++
+     /**
+      * Test if the client is affected by <a href="https://bugs.openjdk.org/browse/JDK-8335181">JDK-8335181</a>.
+      * Affected clients do not support GOAWAY at all. Fixed in 21.0.8 and 17.0.17 which were released in mid-2025.
