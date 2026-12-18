@@ -10,6 +10,9 @@ on:
   push:
     branches:
       - 'ci/drain-test-windows-only'
+    paths:
+      - '.github/workflows/drain-test-windows.yml'
+      - 'extensions/resteasy-reactive/rest/deployment/src/test/java/io/quarkus/resteasy/reactive/server/test/stress/DrainTest.java'
   workflow_dispatch:
     inputs:
       repeat:
