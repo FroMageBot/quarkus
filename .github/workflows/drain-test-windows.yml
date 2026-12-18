@@ -17,7 +17,7 @@ on:
     inputs:
       repeat:
         description: 'Number of times DrainTest is run'
-        default: '10'
+        default: '30'
 
 permissions:
   contents: read
@@ -80,7 +80,7 @@ jobs:
         run: mvn $TEST_ARGS -Dquickly -DskipTests -Dno-format -pl $MODULE -am install
       - name: Run DrainTest
         run: |
-          repeat="${{ github.event.inputs.repeat || '10' }}"
+          repeat="${{ github.event.inputs.repeat || '30' }}"
           mkdir -p ../drain-logs
           failures=0
           for i in $(seq 1 "$repeat"); do
