@@ -44,6 +44,7 @@ jobs:
         variant: [release, main]
     steps:
       - name: Support longpaths on Windows
+        working-directory: .
         run: git config --global core.longpaths true
       - name: Checkout this branch (main variant)
         if: matrix.variant == 'main'
