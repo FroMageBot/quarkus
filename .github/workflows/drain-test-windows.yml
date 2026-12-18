@@ -74,7 +74,7 @@ jobs:
           java-version: 21
       - name: Build the module and its dependencies
         if: matrix.variant == 'main'
-        run: ./mvnw $TEST_ARGS -Dquickly -DskipTests -Dno-format -pl $MODULE -am install
+        run: mvn $TEST_ARGS -Dquickly -DskipTests -Dno-format -pl $MODULE -am install
       - name: Run DrainTest
         run: |
           repeat="${{ github.event.inputs.repeat || '10' }}"
@@ -82,7 +82,7 @@ jobs:
           failures=0
           for i in $(seq 1 "$repeat"); do
             echo "::group::DrainTest run $i/$repeat"
-            if ./mvnw $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
+            if mvn $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
               echo "run $i: PASSED"
             else
               echo "run $i: FAILED"
