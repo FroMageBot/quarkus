@@ -35,7 +35,6 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 
 import io.quarkus.test.QuarkusExtensionTest;
 import io.smallrye.mutiny.Uni;
-import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientOptions;
@@ -116,14 +115,9 @@ public class DrainTest {
                             diagnostics.streamOpened();
                             return request.send();
                         })
-                        .compose(resp -> {
-                            Promise<Long> promise = Promise.promise();
-                            AtomicLong bodyLength = new AtomicLong();
-                            resp.handler(buffer -> bodyLength.addAndGet(buffer.length()));
-                            resp.endHandler(v -> promise.complete(bodyLength.get()));
-                            resp.exceptionHandler(promise::fail);
-                            return promise.future();
-                        })
+                        // TEMPORARY: the body handlers used to be set in a callback that can run after the response
+                        // has ended when fewer requests are in flight (IllegalStateException: Response already ended)
+                        .compose(resp -> resp.body().map(buffer -> (long) buffer.length()))
                         .onComplete(ar -> {
                             if (streamOpened.get()) {
                                 diagnostics.streamClosed();
