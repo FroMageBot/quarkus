@@ -280,7 +280,11 @@ public class DrainTest {
                 .setSsl(true)
                 .setTrustAll(true)
                 .setUseAlpn(true)
-                .setProtocolVersion(HttpVersion.HTTP_2);
+                .setProtocolVersion(HttpVersion.HTTP_2)
+                // The server and the clients of Quarkus use the multiplex implementation by default
+                // (quarkus.vertx.use-http2-multiplex-implementation): use the same here instead of the
+                // implementation that Vert.x uses when it is not configured.
+                .setHttp2MultiplexImplementation(true);
     }
 
     public interface Data {
