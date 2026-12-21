@@ -43,7 +43,7 @@
         <artifactId>exec-maven-plugin</artifactId>
         <version>3.5.0</version>
         <configuration>
-          <mainClass>probe.Probe</mainClass>
+          <mainClass>probe.Attribution</mainClass>
         </configuration>
       </plugin>
     </plugins>
