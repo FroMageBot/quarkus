@@ -58,10 +58,11 @@ public class Attribution {
         VERTX_LEGACY, VERTX_MULTIPLEX, JDK
     }
 
-    record Scenario(boolean serverMux, Client client, boolean blocking, int cap) {
+    record Scenario(boolean serverMux, Client client, boolean blocking, int cap, boolean split) {
         String name() {
             return "server=" + (serverMux ? "multiplex" : "legacy") + " client=" + client.name().toLowerCase()
-                    + " handler=" + (blocking ? "worker" : "eventloop") + " cap=" + (cap == 0 ? "none" : cap);
+                    + " handler=" + (blocking ? "worker" : "eventloop") + " cap=" + (cap == 0 ? "none" : cap)
+                    + " write=" + (split ? "write+end" : "end(buffer)");
         }
     }
 
@@ -71,16 +72,25 @@ public class Attribution {
                 + " rounds=" + ROUNDS + " requests=" + REQUESTS);
         for (boolean serverMux : new boolean[] { true, false }) {
             for (int cap : new int[] { 0, 128, 120, 100, 64, 32, 8 }) {
-                run(new Scenario(serverMux, Client.VERTX_LEGACY, true, cap));
+                run(new Scenario(serverMux, Client.VERTX_LEGACY, true, cap, false));
             }
-            run(new Scenario(serverMux, Client.VERTX_LEGACY, false, 0));
-            run(new Scenario(serverMux, Client.VERTX_MULTIPLEX, true, 0));
+            run(new Scenario(serverMux, Client.VERTX_LEGACY, false, 0, false));
+            run(new Scenario(serverMux, Client.VERTX_MULTIPLEX, true, 0, false));
             // The JDK client fails the requests that exceed the limit instead of queueing them: always cap it
-            run(new Scenario(serverMux, Client.JDK, true, 120));
-            run(new Scenario(serverMux, Client.JDK, true, 100));
-            run(new Scenario(serverMux, Client.JDK, true, 64));
-            run(new Scenario(serverMux, Client.JDK, false, 100));
+            run(new Scenario(serverMux, Client.JDK, true, 120, false));
+            run(new Scenario(serverMux, Client.JDK, true, 100, false));
+            run(new Scenario(serverMux, Client.JDK, true, 64, false));
+            run(new Scenario(serverMux, Client.JDK, false, 100, false));
         }
+        // Like RESTEasy Reactive: the body is written, then the response is ended with a separate call
+        // (which produces an empty DATA frame with END_STREAM)
+        run(new Scenario(true, Client.VERTX_LEGACY, true, 0, true));
+        run(new Scenario(true, Client.VERTX_LEGACY, true, 128, true));
+        run(new Scenario(true, Client.VERTX_LEGACY, true, 100, true));
+        run(new Scenario(true, Client.VERTX_LEGACY, false, 0, true));
+        run(new Scenario(true, Client.VERTX_MULTIPLEX, true, 0, true));
+        run(new Scenario(true, Client.VERTX_MULTIPLEX, false, 0, true));
+        run(new Scenario(false, Client.VERTX_LEGACY, true, 0, true));
         System.out.println("PROBE done");
         System.exit(0);
     }
@@ -110,13 +120,21 @@ public class Attribution {
                 serverChannel.set(c.channel());
             }
             req.response().endHandler(v -> appActive.decrementAndGet());
+            Runnable respond = () -> {
+                if (s.split()) {
+                    req.response().write(DATA);
+                    req.response().end();
+                } else {
+                    req.response().end(DATA);
+                }
+            };
             if (s.blocking()) {
                 vertx.<Void> executeBlocking(() -> {
-                    req.response().end(DATA);
+                    respond.run();
                     return null;
                 }, false);
             } else {
-                req.response().end(DATA);
+                respond.run();
             }
         }).listen().await(30, TimeUnit.SECONDS);
         int port = server.actualPort();

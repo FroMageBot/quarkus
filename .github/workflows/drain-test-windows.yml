@@ -17,7 +17,7 @@ on:
     inputs:
       repeat:
         description: 'Number of times DrainTest is run'
-        default: '30'
+        default: '20'
 
 permissions:
   contents: read
@@ -38,13 +38,20 @@ defaults:
 
 jobs:
   drain-test:
-    name: DrainTest on ${{ matrix.variant }} (JDK 21, Windows)
+    name: DrainTest ${{ matrix.name }} (JDK 21, Windows)
     runs-on: windows-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        variant: [main]
+        # client: the implementation of the HTTP/2 client (drain.mux); cap: maximum requests in flight (drain.cap, 0 = none)
+        include:
+          - { name: 'legacy client, no cap', variant: main, mux: 'false', cap: '0' }
+          - { name: 'legacy client, cap 128', variant: main, mux: 'false', cap: '128' }
+          - { name: 'legacy client, cap 100', variant: main, mux: 'false', cap: '100' }
+          - { name: 'legacy client, cap 64', variant: main, mux: 'false', cap: '64' }
+          - { name: 'multiplex client, cap 128', variant: main, mux: 'true', cap: '128' }
+          - { name: 'multiplex client, cap 100', variant: main, mux: 'true', cap: '100' }
     steps:
       - name: Support longpaths on Windows
         working-directory: .
@@ -80,12 +87,12 @@ jobs:
         run: mvn $TEST_ARGS -Dquickly -DskipTests -Dno-format -pl $MODULE -am install
       - name: Run DrainTest
         run: |
-          repeat="${{ github.event.inputs.repeat || '30' }}"
+          repeat="${{ github.event.inputs.repeat || '20' }}"
           mkdir -p ../drain-logs
           failures=0
           for i in $(seq 1 "$repeat"); do
             echo "::group::DrainTest run $i/$repeat"
-            if mvn $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
+            if mvn $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Ddrain.mux=${{ matrix.mux }} -Ddrain.cap=${{ matrix.cap }} -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
               echo "run $i: PASSED"
             else
               echo "run $i: FAILED"
@@ -97,11 +104,11 @@ jobs:
             echo "::endgroup::"
           done
           echo "DrainTest failed in $failures out of $repeat runs"
-          echo "### DrainTest on ${{ matrix.variant }}: failed in $failures out of $repeat runs" >> "$GITHUB_STEP_SUMMARY"
+          echo "### DrainTest ${{ matrix.name }}: failed in $failures out of $repeat runs" >> "$GITHUB_STEP_SUMMARY"
           [ "$failures" -eq 0 ]
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: drain-logs-${{ matrix.variant }}
+          name: drain-logs-${{ matrix.mux }}-${{ matrix.cap }}
           path: drain-logs

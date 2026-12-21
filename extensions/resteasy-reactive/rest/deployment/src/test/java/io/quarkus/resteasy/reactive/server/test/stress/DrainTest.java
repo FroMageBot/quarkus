@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -98,7 +99,12 @@ public class DrainTest {
             AtomicLong sum = new AtomicLong();
             AtomicReference<Throwable> failure = new AtomicReference<>();
 
+            // TEMPORARY investigation knob: maximum number of requests in flight (0 = no limit)
+            int cap = Integer.getInteger("drain.cap", 0);
+            Semaphore inFlight = new Semaphore(cap > 0 ? cap : Integer.MAX_VALUE);
+
             for (int i = 0; i < num; i++) {
+                inFlight.acquire();
                 int id = i;
                 diagnostics.requestStarted(id);
                 AtomicBoolean streamOpened = new AtomicBoolean();
@@ -122,6 +128,7 @@ public class DrainTest {
                             if (streamOpened.get()) {
                                 diagnostics.streamClosed();
                             }
+                            inFlight.release();
                         })
                         .onSuccess(length -> {
                             diagnostics.requestSucceeded();
@@ -284,7 +291,7 @@ public class DrainTest {
                 // The server and the clients of Quarkus use the multiplex implementation by default
                 // (quarkus.vertx.use-http2-multiplex-implementation): use the same here instead of the
                 // implementation that Vert.x uses when it is not configured.
-                .setHttp2MultiplexImplementation(true);
+                .setHttp2MultiplexImplementation(Boolean.getBoolean("drain.mux"));
     }
 
     public interface Data {
