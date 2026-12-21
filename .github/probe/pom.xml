@@ -29,6 +29,12 @@
       <artifactId>vertx-core</artifactId>
       <version>${vertx.version}</version>
     </dependency>
+    <!-- Needed by Netty to generate the self-signed certificate on some JDKs -->
+    <dependency>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcpkix-jdk18on</artifactId>
+      <version>1.80</version>
+    </dependency>
   </dependencies>
   <build>
     <plugins>
