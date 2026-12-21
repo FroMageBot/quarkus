@@ -1,0 +1,54 @@
+# TEMPORARY: runs the standalone HTTP/2 stream limit probe (plain Vert.x, no Quarkus) on Windows and on Linux.
+# Not meant to be merged.
+name: HTTP/2 stream limit probe
+
+on:
+  push:
+    branches:
+      - 'ci/drain-test-windows-only'
+    paths:
+      - '.github/workflows/probe-windows.yml'
+      - '.github/probe/**'
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: 'Rounds of 10000 requests per combination'
+        default: '30'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Run the probe
+        run: |
+          mvn -B -f .github/probe/pom.xml compile exec:java -Drounds=${{ github.event.inputs.rounds || '30' }} 2>&1 | tee probe.log
+          {
+            echo '### Probe on ${{ matrix.os }}'
+            echo '```'
+            grep "PROBE RESULT" probe.log | sed 's/^.*PROBE RESULT //'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-${{ matrix.os }}
+          path: probe.log
