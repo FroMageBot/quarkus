@@ -11,6 +11,7 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -37,7 +38,6 @@ import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientOptions;
-import io.vertx.core.http.HttpClientRequest;
 import io.vertx.core.http.HttpConnection;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpVersion;
@@ -101,8 +101,15 @@ public class DrainTest {
             for (int i = 0; i < num; i++) {
                 int id = i;
                 diagnostics.requestStarted(id);
+                AtomicBoolean streamOpened = new AtomicBoolean();
                 client.request(HttpMethod.GET, path)
-                        .compose(HttpClientRequest::send)
+                        .compose(request -> {
+                            // The request is created once the client has a stream (HTTP/2) or a connection (HTTP/1)
+                            // available for it, as opposed to being queued.
+                            streamOpened.set(true);
+                            diagnostics.streamOpened();
+                            return request.send();
+                        })
                         .compose(resp -> {
                             Promise<Long> promise = Promise.promise();
                             AtomicLong bodyLength = new AtomicLong();
@@ -110,6 +117,11 @@ public class DrainTest {
                             resp.endHandler(v -> promise.complete(bodyLength.get()));
                             resp.exceptionHandler(promise::fail);
                             return promise.future();
+                        })
+                        .onComplete(ar -> {
+                            if (streamOpened.get()) {
+                                diagnostics.streamClosed();
+                            }
                         })
                         .onSuccess(length -> {
                             diagnostics.requestSucceeded();
@@ -161,24 +173,51 @@ public class DrainTest {
         private final AtomicInteger succeeded = new AtomicInteger();
         private final AtomicInteger failed = new AtomicInteger();
         private final AtomicInteger peakPending = new AtomicInteger();
+        // Streams the client actually opened and has not completed yet, not counting the requests it queued
+        private final AtomicInteger activeStreams = new AtomicInteger();
+        private final AtomicInteger peakActiveStreams = new AtomicInteger();
         private volatile HttpConnection lastConnection;
 
         void connected(HttpConnection connection) {
             lastConnection = connection;
             record("connection opened: " + connection.remoteAddress() + ", remote settings at connect: "
-                    + connection.remoteSettings());
-            connection.remoteSettingsHandler(settings -> record("remote settings received (started=" + started.get()
-                    + ", pending=" + pending() + "): " + settings));
-            connection.goAwayHandler(goAway -> record("GOAWAY received (errorCode=" + goAway.getErrorCode()
-                    + ", lastStreamId=" + goAway.getLastStreamId() + ", pending=" + pending() + ")"));
-            connection.shutdownHandler(v -> record("connection shutdown (pending=" + pending() + ")"));
+                    + remoteSettings(connection));
+            if (supportsSettings(connection)) {
+                connection.remoteSettingsHandler(settings -> record("remote settings received (started=" + started.get()
+                        + ", pending=" + pending() + "): " + settings));
+                connection.goAwayHandler(goAway -> record("GOAWAY received (errorCode=" + goAway.getErrorCode()
+                        + ", lastStreamId=" + goAway.getLastStreamId() + ", pending=" + pending() + ")"));
+                connection.shutdownHandler(v -> record("connection shutdown (pending=" + pending() + ")"));
+            }
             connection.exceptionHandler(t -> record("connection exception (pending=" + pending() + "): " + t));
             connection.closeHandler(v -> record("connection closed (pending=" + pending() + ")"));
+        }
+
+        private static boolean supportsSettings(HttpConnection connection) {
+            try {
+                connection.remoteSettings();
+                return true;
+            } catch (UnsupportedOperationException e) {
+                // HTTP/1.x connections don't support SETTINGS
+                return false;
+            }
+        }
+
+        private static String remoteSettings(HttpConnection connection) {
+            return supportsSettings(connection) ? String.valueOf(connection.remoteSettings()) : "n/a (HTTP/1.x)";
         }
 
         void requestStarted(int id) {
             started.incrementAndGet();
             peakPending.accumulateAndGet(pending(), Math::max);
+        }
+
+        void streamOpened() {
+            peakActiveStreams.accumulateAndGet(activeStreams.incrementAndGet(), Math::max);
+        }
+
+        void streamClosed() {
+            activeStreams.decrementAndGet();
         }
 
         void requestSucceeded() {
@@ -190,7 +229,8 @@ public class DrainTest {
             if (count <= 20) {
                 String code = t instanceof StreamResetException reset ? " (RST_STREAM code " + reset.getCode() + ")" : "";
                 record("request #" + id + " failed" + code + " [started=" + started.get() + ", succeeded=" + succeeded.get()
-                        + ", failed=" + count + ", pending=" + pending() + "]: " + t);
+                        + ", failed=" + count + ", pending=" + pending() + ", active streams=" + activeStreams.get()
+                        + ", peak active streams=" + peakActiveStreams.get() + "]: " + t);
             }
         }
 
@@ -210,10 +250,11 @@ public class DrainTest {
             StringBuilder sb = new StringBuilder("DrainTest diagnostics: started=").append(started.get())
                     .append(", succeeded=").append(succeeded.get())
                     .append(", failed=").append(failed.get())
-                    .append(", peak pending requests when sending=").append(peakPending.get());
+                    .append(", peak pending requests when sending=").append(peakPending.get())
+                    .append(", peak active streams=").append(peakActiveStreams.get());
             HttpConnection connection = lastConnection;
             if (connection != null) {
-                sb.append(", last connection remote settings=").append(connection.remoteSettings());
+                sb.append(", last connection remote settings=").append(remoteSettings(connection));
             }
             sb.append(System.lineSeparator());
             events.forEach(e -> sb.append("  ").append(e).append(System.lineSeparator()));
