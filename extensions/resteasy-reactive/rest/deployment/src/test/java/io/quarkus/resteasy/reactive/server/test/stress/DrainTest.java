@@ -60,14 +60,29 @@ public class DrainTest {
     private static final long RUN_TIMEOUT = System.getenv("CI") != null ? 120 : 60;
 
     @RegisterExtension
-    static QuarkusExtensionTest test = new QuarkusExtensionTest()
+    static QuarkusExtensionTest test = configure(new QuarkusExtensionTest()
             .setArchiveProducer(() -> ShrinkWrap.create(JavaArchive.class)
                     .addClasses(MyEndpoint.class, BytesData.class, Data.class, DataBodyWriter.class, StreamTracer.class)
                     .addAsResource("server-keystore.jks"))
             .overrideConfigKey("quarkus.http.ssl.certificate.key-store-file", "server-keystore.jks")
             .overrideConfigKey("quarkus.http.ssl.certificate.key-store-password", "secret")
-            // TEMPORARY investigation: log the HTTP/2 frames of the server (recorded by FrameRecorder)
-            .overrideConfigKey("quarkus.http.log-activity", "true");
+            .overrideConfigKey("quarkus.http.log-activity", "false"));
+
+    // TEMPORARY investigation: -Ddrain.trace=false disables the recording of the HTTP/2 frames (which slows the test down
+    // and hides the problem), -Ddrain.sndbuf=<bytes> sets the size of the send buffer of the sockets of the server
+    private static final boolean TRACE = !"false".equals(System.getProperty("drain.trace"));
+
+    private static QuarkusExtensionTest configure(QuarkusExtensionTest extension) {
+        if (TRACE) {
+            // log the HTTP/2 frames of the server (recorded by FrameRecorder)
+            extension.overrideConfigKey("quarkus.http.log-activity", "true");
+        }
+        String sendBuffer = System.getProperty("drain.sndbuf");
+        if (sendBuffer != null && !sendBuffer.isBlank()) {
+            extension.overrideConfigKey("quarkus.http.send-buffer-size", sendBuffer);
+        }
+        return extension;
+    }
 
     @Test
     void testAsyncHttp1() throws Exception {
@@ -99,8 +114,10 @@ public class DrainTest {
 
     private void runTest(String path, HttpClientOptions options) throws Exception {
         int num = 10_000;
-        FrameRecorder.installOnce();
-        FrameRecorder.INSTANCE.clear();
+        if (TRACE) {
+            FrameRecorder.installOnce();
+            FrameRecorder.INSTANCE.clear();
+        }
         Vertx vertx = Vertx.vertx();
         Diagnostics diagnostics = new Diagnostics();
         HttpClient client = vertx.httpClientBuilder()
@@ -406,7 +423,7 @@ public class DrainTest {
                 .setTrustAll(true)
                 .setUseAlpn(TLS)
                 .setHttp2ClearTextUpgrade(false)
-                .setLogActivity(true)
+                .setLogActivity(TRACE)
                 .setProtocolVersion(HttpVersion.HTTP_2)
                 // The server and the clients of Quarkus use the multiplex implementation by default
                 // (quarkus.vertx.use-http2-multiplex-implementation): use the same here instead of the
@@ -436,6 +453,9 @@ public class DrainTest {
         private final java.util.Set<Object> traced = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
         public void init(@jakarta.enterprise.event.Observes io.vertx.ext.web.Router router) {
+            if ("false".equals(System.getProperty("drain.trace"))) {
+                return;
+            }
             router.route().order(-1000).handler(ctx -> {
                 HttpConnection connection = ctx.request().connection();
                 if (connection instanceof io.vertx.core.net.impl.ConnectionBase base && traced.add(base)) {

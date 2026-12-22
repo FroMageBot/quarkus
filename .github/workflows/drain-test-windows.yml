@@ -46,9 +46,11 @@ jobs:
       matrix:
         # client: the implementation of the HTTP/2 client (drain.mux); cap: maximum requests in flight (drain.cap, 0 = none)
         include:
-          - { name: 'legacy client, no cap', variant: main, mux: 'false', cap: '0' }
-          - { name: 'legacy client, no cap, no TLS', variant: main, mux: 'false', cap: '0', tls: 'false' }
-          - { name: 'multiplex client, no cap', variant: main, mux: 'true', cap: '0' }
+          # without the recording of the frames (trace=false), which slows the test down and hides the problem
+          - { name: 'TLS, default send buffer', variant: main, mux: 'false', cap: '0', tls: 'true', trace: 'false', sndbuf: '' }
+          - { name: 'TLS, send buffer 4MB', variant: main, mux: 'false', cap: '0', tls: 'true', trace: 'false', sndbuf: '4194304' }
+          - { name: 'TLS, send buffer 16KB', variant: main, mux: 'false', cap: '0', tls: 'true', trace: 'false', sndbuf: '16384' }
+          - { name: 'cleartext, default send buffer', variant: main, mux: 'false', cap: '0', tls: 'false', trace: 'false', sndbuf: '' }
     steps:
       - name: Support longpaths on Windows
         working-directory: .
@@ -84,12 +86,12 @@ jobs:
         run: mvn $TEST_ARGS -Dquickly -DskipTests -Dno-format -pl $MODULE -am install
       - name: Run DrainTest
         run: |
-          repeat="${{ github.event.inputs.repeat || '20' }}"
+          repeat="${{ github.event.inputs.repeat || '30' }}"
           mkdir -p ../drain-logs
           failures=0
           for i in $(seq 1 "$repeat"); do
             echo "::group::DrainTest run $i/$repeat"
-            if mvn $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Ddrain.mux=${{ matrix.mux }} -Ddrain.cap=${{ matrix.cap }} -Ddrain.tls=${{ matrix.tls || 'true' }} -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
+            if mvn $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Ddrain.mux=${{ matrix.mux }} -Ddrain.cap=${{ matrix.cap }} -Ddrain.tls=${{ matrix.tls || 'true' }} -Ddrain.trace=${{ matrix.trace || 'true' }} -Ddrain.sndbuf=${{ matrix.sndbuf }} -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
               echo "run $i: PASSED"
             else
               echo "run $i: FAILED"
@@ -121,5 +123,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: drain-logs-${{ matrix.mux }}-${{ matrix.cap }}-${{ matrix.tls || 'true' }}
+          name: drain-logs-${{ matrix.tls }}-${{ matrix.sndbuf || 'default' }}
           path: drain-logs
