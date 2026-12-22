@@ -66,7 +66,7 @@ public class Attribution {
         String name() {
             return "server=" + (netty != null ? "netty-only:" + netty : serverMux ? "multiplex" : "legacy") + " client=" + client.name().toLowerCase()
                     + " handler=" + (blocking ? "worker" : "eventloop") + " cap=" + (cap == 0 ? "none" : cap)
-                    + " write=" + (split ? "write+end" : "end(buffer)") + (TLS ? "" : " cleartext");
+                    + " write=" + (split ? "write+end" : "end(buffer)") + (TLS ? "" : " cleartext") + (SEPARATE ? " separate-client-vertx" : "");
         }
     }
 
@@ -76,6 +76,7 @@ public class Attribution {
     static final boolean FRAMES_ALWAYS = Boolean.getBoolean("frames.always");
     // -Dprobe.tls=false: HTTP/2 over cleartext TCP (prior knowledge), to find out if TLS takes part in the problem
     static final boolean TLS = !"false".equals(System.getProperty("probe.tls"));
+    static final boolean SEPARATE = Boolean.getBoolean("probe.separate");
     static FrameRecorder recorder;
     static final AtomicInteger stacks = new AtomicInteger();
     static int dumps;
@@ -126,6 +127,8 @@ public class Attribution {
 
     static void run(Scenario s) throws Exception {
         Vertx vertx = Vertx.vertx();
+        // -Dprobe.separate=true: the client has its own Vertx instance (own event loops), like DrainTest and Quarkus
+        Vertx clientVertx = SEPARATE ? Vertx.vertx() : vertx;
         AtomicInteger appActive = new AtomicInteger();
         AtomicInteger appPeak = new AtomicInteger();
         AtomicReference<Channel> serverChannel = new AtomicReference<>();
@@ -250,7 +253,7 @@ public class Attribution {
                     };
                 }
                 default -> {
-                    HttpClient client = vertx.createHttpClient(new HttpClientOptions()
+                    HttpClient client = clientVertx.createHttpClient(new HttpClientOptions()
                             .setDefaultHost("localhost")
                             .setDefaultPort(port)
                             .setSsl(TLS)
@@ -346,6 +349,9 @@ public class Attribution {
             nettyServer.close();
         } else {
             server.close().await(30, TimeUnit.SECONDS);
+        }
+        if (clientVertx != vertx) {
+            clientVertx.close().await(30, TimeUnit.SECONDS);
         }
         vertx.close().await(30, TimeUnit.SECONDS);
     }
