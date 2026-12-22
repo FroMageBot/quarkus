@@ -47,6 +47,7 @@ jobs:
         # client: the implementation of the HTTP/2 client (drain.mux); cap: maximum requests in flight (drain.cap, 0 = none)
         include:
           - { name: 'legacy client, no cap', variant: main, mux: 'false', cap: '0' }
+          - { name: 'legacy client, no cap, no TLS', variant: main, mux: 'false', cap: '0', tls: 'false' }
           - { name: 'multiplex client, no cap', variant: main, mux: 'true', cap: '0' }
     steps:
       - name: Support longpaths on Windows
@@ -88,7 +89,7 @@ jobs:
           failures=0
           for i in $(seq 1 "$repeat"); do
             echo "::group::DrainTest run $i/$repeat"
-            if mvn $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Ddrain.mux=${{ matrix.mux }} -Ddrain.cap=${{ matrix.cap }} -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
+            if mvn $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Ddrain.mux=${{ matrix.mux }} -Ddrain.cap=${{ matrix.cap }} -Ddrain.tls=${{ matrix.tls || 'true' }} -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
               echo "run $i: PASSED"
             else
               echo "run $i: FAILED"
@@ -101,7 +102,10 @@ jobs:
             for f in "$MODULE"/target/drain-frames/*.gz; do
               [ -f "$f" ] || continue
               echo "--- frames of run $i: $f"
-              python .github/probe/analyze.py "$f" 2>&1 | tee -a "../drain-logs/analysis.txt" | head -30
+              # no pipe to head: with pipefail the broken pipe would end the loop
+              python .github/probe/analyze.py "$f" > "../drain-logs/analysis-run-$i.txt" 2>&1 || true
+              cat "../drain-logs/analysis-run-$i.txt" >> "../drain-logs/analysis.txt"
+              grep -vE "^     \[|^  stream [0-9]+:|^  refusal" "../drain-logs/analysis-run-$i.txt" | cut -c1-300 || true
               if [ "$(ls ../drain-logs/frames 2>/dev/null | wc -l)" -lt 3 ]; then
                 mkdir -p ../drain-logs/frames
                 cp "$f" "../drain-logs/frames/run-$i-$(basename "$f")"
@@ -117,5 +121,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: drain-logs-${{ matrix.mux }}-${{ matrix.cap }}
+          name: drain-logs-${{ matrix.mux }}-${{ matrix.cap }}-${{ matrix.tls || 'true' }}
           path: drain-logs

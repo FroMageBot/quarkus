@@ -157,7 +157,8 @@ public class DrainTest {
             if (!completed || failure.get() != null || sum.get() != 1_000_000_000L
                     || Boolean.getBoolean("drain.frames.always")) {
                 FrameRecorder.INSTANCE.dump(path.replace('/', '_') + "-" + System.nanoTime() / 1_000_000 + ".log.gz",
-                        "serverPort=8444 path=" + path + " completed=" + completed + " sum=" + sum.get() + " failure="
+                        "serverPort=" + SERVER_PORT + " path=" + path + " completed=" + completed + " sum=" + sum.get()
+                                + " failure="
                                 + failure.get());
             }
             if (!completed || failure.get() != null) {
@@ -393,13 +394,18 @@ public class DrainTest {
                 .setTrustAll(true);
     }
 
+    // TEMPORARY investigation: -Ddrain.tls=false speaks HTTP/2 over cleartext TCP (prior knowledge) to the HTTP port
+    private static final boolean TLS = !"false".equals(System.getProperty("drain.tls"));
+    private static final int SERVER_PORT = TLS ? 8444 : 8081;
+
     private static HttpClientOptions createHttp2Options() {
         return new HttpClientOptions()
                 .setDefaultHost("localhost")
-                .setDefaultPort(8444)
-                .setSsl(true)
+                .setDefaultPort(SERVER_PORT)
+                .setSsl(TLS)
                 .setTrustAll(true)
-                .setUseAlpn(true)
+                .setUseAlpn(TLS)
+                .setHttp2ClearTextUpgrade(false)
                 .setLogActivity(true)
                 .setProtocolVersion(HttpVersion.HTTP_2)
                 // The server and the clients of Quarkus use the multiplex implementation by default
