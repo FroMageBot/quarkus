@@ -46,12 +46,19 @@ final class NettyServer implements AutoCloseable {
      * HEADERS and the DATA and flushes once; "headers-flush" flushes the HEADERS and then writes and flushes the DATA;
      * the "-worker" variants do it from another thread than the event loop of the connection.
      */
-    static final String[] MODES = { "same-flush", "headers-flush", "same-flush-worker", "headers-flush-worker" };
+    static final String[] MODES = System.getProperty("netty.modes",
+            "same-flush,headers-flush,same-flush-worker,headers-flush-worker").split(",");
 
     private final java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(4);
 
-    int start(SelfSignedCertificate cert, int maxStreams, boolean logFrames, byte[] body, String mode,
+    int start(SelfSignedCertificate cert, int maxStreams, boolean logFrames, byte[] body, String modeName,
             Consumer<Channel> onConnection) throws Exception {
+        // "uniform-": the byte distributor that Vert.x uses for its multiplex codec, instead of the default of Netty
+        String mode = modeName;
+        boolean uniform = mode.startsWith("uniform-");
+        if (uniform) {
+            mode = mode.substring("uniform-".length());
+        }
         boolean headersFlush = mode.startsWith("headers-flush");
         boolean worker = mode.endsWith("-worker");
         SslContext ssl = SslContextBuilder.forServer(new File(cert.certificatePath()), new File(cert.privateKeyPath()))
@@ -69,8 +76,9 @@ final class NettyServer implements AutoCloseable {
                         ch.pipeline().addLast(new ApplicationProtocolNegotiationHandler(ApplicationProtocolNames.HTTP_2) {
                             @Override
                             protected void configurePipeline(ChannelHandlerContext ctx, String protocol) {
-                                Http2FrameCodecBuilder builder = Http2FrameCodecBuilder.forServer()
-                                        .initialSettings(Http2Settings.defaultSettings().maxConcurrentStreams(maxStreams));
+                                Http2FrameCodecBuilder builder = uniform ? new UniformBuilder()
+                                        : Http2FrameCodecBuilder.forServer();
+                                builder.initialSettings(Http2Settings.defaultSettings().maxConcurrentStreams(maxStreams));
                                 if (logFrames) {
                                     builder.frameLogger(new Http2FrameLogger(LogLevel.DEBUG));
                                 }
@@ -111,6 +119,27 @@ final class NettyServer implements AutoCloseable {
                     }
                 }).bind("localhost", 0).sync().channel();
         return ((java.net.InetSocketAddress) server.localAddress()).getPort();
+    }
+
+    /** The codec builder of Vert.x (Http2CustomFrameCodecBuilder) without the rest: only its byte distributor. */
+    static final class UniformBuilder extends Http2FrameCodecBuilder {
+
+        @Override
+        public boolean isServer() {
+            return true;
+        }
+
+        @Override
+        public Http2FrameCodec build() {
+            io.netty.handler.codec.http2.Http2Connection connection = new io.netty.handler.codec.http2.DefaultHttp2Connection(
+                    true, maxReservedStreams());
+            io.netty.handler.codec.http2.StreamByteDistributor distributor = new io.netty.handler.codec.http2.UniformStreamByteDistributor(
+                    connection);
+            connection.remote().flowController(
+                    new io.netty.handler.codec.http2.DefaultHttp2RemoteFlowController(connection, distributor));
+            connection(connection);
+            return super.build();
+        }
     }
 
     @Override
