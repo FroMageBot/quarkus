@@ -45,16 +45,26 @@ jobs:
           MAVEN_OPTS: -Xmx3g
         run: |
           mvn -B -f .github/probe/pom.xml compile exec:java -Drounds=${{ github.event.inputs.rounds || '15' }} -Dframes=true 2>&1 | tee probe.log
-          mkdir -p frames
+          mkdir -p frames frames-netty
           cp -r .github/probe/frames/. frames/ 2>/dev/null || true
           ls -la frames || true
+      - name: Run the probe with a server that is Netty only (no Vert.x), frames recorded
+        env:
+          MAVEN_OPTS: -Xmx3g
+        run: |
+          mvn -B -f .github/probe/pom.xml exec:java -Drounds=${{ github.event.inputs.rounds || '15' }} -Dframes=true -Dnetty=true -Dframes.dir=frames-netty 2>&1 | tee probe-netty.log
+          mkdir -p frames-netty
+          cp -r .github/probe/frames-netty/. frames-netty/ 2>/dev/null || true
+          ls -la frames-netty || true
       - name: Analyse the frames
         run: |
           {
             echo '### Probe on ${{ matrix.os }}'
             echo '```'
             grep -E "PROBE RESULT|PROBE round" probe.log | sed 's/^.*PROBE //' | cut -c1-300
-            for f in frames/*.gz; do
+            echo '--- Netty only server:'
+            grep -E "PROBE RESULT|PROBE round" probe-netty.log | sed 's/^.*PROBE //' | cut -c1-300
+            for f in frames/*.gz frames-netty/*.gz; do
               [ -f "$f" ] || continue
               echo "--- $f"
               python3 .github/probe/analyze.py "$f"
@@ -68,4 +78,6 @@ jobs:
           name: probe-${{ matrix.os }}
           path: |
             probe.log
+            probe-netty.log
             frames
+            frames-netty

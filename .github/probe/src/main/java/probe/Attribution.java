@@ -58,9 +58,13 @@ public class Attribution {
         VERTX_LEGACY, VERTX_MULTIPLEX, JDK
     }
 
-    record Scenario(boolean serverMux, Client client, boolean blocking, int cap, boolean split) {
+    record Scenario(boolean serverMux, Client client, boolean blocking, int cap, boolean split, boolean netty) {
+        Scenario(boolean serverMux, Client client, boolean blocking, int cap, boolean split) {
+            this(serverMux, client, blocking, cap, split, false);
+        }
+
         String name() {
-            return "server=" + (serverMux ? "multiplex" : "legacy") + " client=" + client.name().toLowerCase()
+            return "server=" + (netty ? "netty-only" : serverMux ? "multiplex" : "legacy") + " client=" + client.name().toLowerCase()
                     + " handler=" + (blocking ? "worker" : "eventloop") + " cap=" + (cap == 0 ? "none" : cap)
                     + " write=" + (split ? "write+end" : "end(buffer)");
         }
@@ -79,7 +83,11 @@ public class Attribution {
             recorder = FrameRecorder.install(3_000_000);
             System.out.println("PROBE java=" + System.getProperty("java.version") + " os=" + System.getProperty("os.name")
                     + " rounds=" + ROUNDS + " requests=" + REQUESTS + " (frames)");
-            run(new Scenario(true, Client.VERTX_LEGACY, true, 0, false));
+            if (Boolean.getBoolean("netty")) {
+                run(new Scenario(true, Client.VERTX_LEGACY, true, 0, false, true));
+            } else {
+                run(new Scenario(true, Client.VERTX_LEGACY, true, 0, false));
+            }
             System.out.println("PROBE done");
             System.exit(0);
         }
@@ -130,7 +138,19 @@ public class Attribution {
                 .setInitialSettings(new Http2Settings().setMaxConcurrentStreams(MAX_STREAMS))
                 .setLogActivity(FRAMES)
                 .setHttp2MultiplexImplementation(s.serverMux());
-        HttpServer server = vertx.createHttpServer(serverOptions).requestHandler(req -> {
+        HttpServer server = null;
+        NettyServer nettyServer = null;
+        int port;
+        if (s.netty()) {
+            nettyServer = new NettyServer();
+            port = nettyServer.start(cert, (int) MAX_STREAMS, FRAMES, DATA.getBytes(), channel -> {
+                serverChannel.set(channel);
+                if (recorder != null) {
+                    traceStreams(channel);
+                }
+            });
+        } else {
+            server = vertx.createHttpServer(serverOptions).requestHandler(req -> {
             appPeak.accumulateAndGet(appActive.incrementAndGet(), Math::max);
             if (req.connection() instanceof ConnectionBase c) {
                 serverChannel.set(c.channel());
@@ -157,7 +177,9 @@ public class Attribution {
                 traceStreams(c.channel());
             }
         }).listen().await(30, TimeUnit.SECONDS);
-        int port = server.actualPort();
+            port = server.actualPort();
+        }
+
 
         // Sample, on the server, the number of active streams of the Netty HTTP/2 connection, and compare it with
         // the number of requests the application is handling.
@@ -292,7 +314,7 @@ public class Attribution {
             }
             if (recorder != null && (!failures.isEmpty() || FRAMES_ALWAYS) && dumps < 3) {
                 dumps++;
-                java.nio.file.Path file = java.nio.file.Path.of("frames", "round-" + round + ".log.gz");
+                java.nio.file.Path file = java.nio.file.Path.of(System.getProperty("frames.dir", "frames"), "round-" + round + ".log.gz");
                 recorder.dump(file, "serverPort=" + port + " round=" + round + " scenario=" + s.name() + " refused="
                         + refused + " other=" + other + " ok=" + ok.get());
                 System.out.println("PROBE frames dumped to " + file + " (" + recorder.size() + " lines)");
@@ -310,7 +332,11 @@ public class Attribution {
                 + " samplesWithGap>=3=" + samplesWithGap.get()
                 + " residualActiveStreamsAfterRound=" + maxResidual);
         vertx.cancelTimer(timer);
-        server.close().await(30, TimeUnit.SECONDS);
+        if (nettyServer != null) {
+            nettyServer.close();
+        } else {
+            server.close().await(30, TimeUnit.SECONDS);
+        }
         vertx.close().await(30, TimeUnit.SECONDS);
     }
 
