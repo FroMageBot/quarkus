@@ -71,9 +71,12 @@ public class DrainTest {
     // TEMPORARY investigation: -Ddrain.trace=false disables the recording of the HTTP/2 frames (which slows the test down
     // and hides the problem), -Ddrain.sndbuf=<bytes> sets the size of the send buffer of the sockets of the server
     private static final boolean TRACE = !"false".equals(System.getProperty("drain.trace"));
+    // drain.read=body (resp.body()) or handlers (resp.handler(...) + resp.end())
+    private static final String READ = System.getProperty("drain.read", "body");
 
     private static QuarkusExtensionTest configure(QuarkusExtensionTest extension) {
-        if (TRACE) {
+        // read the property here, TRACE is not initialized yet when the extension is created
+        if (!"false".equals(System.getProperty("drain.trace"))) {
             // log the HTTP/2 frames of the server (recorded by FrameRecorder)
             extension.overrideConfigKey("quarkus.http.log-activity", "true");
         }
@@ -149,7 +152,15 @@ public class DrainTest {
                         })
                         // TEMPORARY: the body handlers used to be set in a callback that can run after the response
                         // has ended when fewer requests are in flight (IllegalStateException: Response already ended)
-                        .compose(resp -> resp.body().map(buffer -> (long) buffer.length()))
+                        .compose(resp -> {
+                            diagnostics.responseHeaders(resp);
+                            if ("handlers".equals(READ)) {
+                                AtomicLong received = new AtomicLong();
+                                resp.handler(chunk -> received.addAndGet(chunk.length()));
+                                return resp.end().map(v -> received.get());
+                            }
+                            return resp.body().map(buffer -> (long) buffer.length());
+                        })
                         .onComplete(ar -> {
                             if (streamOpened.get()) {
                                 diagnostics.streamClosed();
@@ -158,6 +169,9 @@ public class DrainTest {
                         })
                         .onSuccess(length -> {
                             diagnostics.requestSucceeded();
+                            if (length != 100_000L) {
+                                diagnostics.shortResponse(id, length);
+                            }
                             sum.addAndGet(length);
                             latch.countDown();
                         })
@@ -178,7 +192,7 @@ public class DrainTest {
                                 + " failure="
                                 + failure.get());
             }
-            if (!completed || failure.get() != null) {
+            if (!completed || failure.get() != null || sum.get() != 1_000_000_000L) {
                 // The events are printed first, so that they are available even if the assertions below are not enough
                 // to understand the failure.
                 System.err.println(diagnostics.report());
@@ -358,6 +372,20 @@ public class DrainTest {
             activeStreams.decrementAndGet();
         }
 
+        private final AtomicInteger shortResponses = new AtomicInteger();
+        private final Queue<String> shortResponseEvents = new ConcurrentLinkedQueue<>();
+
+        void responseHeaders(io.vertx.core.http.HttpClientResponse resp) {
+            // nothing to record: the lengths are checked when the response ends
+        }
+
+        void shortResponse(int id, long length) {
+            if (shortResponses.incrementAndGet() <= 30) {
+                shortResponseEvents.add("request " + id + " got " + length + " bytes instead of 100000, on thread "
+                        + Thread.currentThread().getName());
+            }
+        }
+
         void requestSucceeded() {
             succeeded.incrementAndGet();
         }
@@ -385,7 +413,8 @@ public class DrainTest {
         }
 
         String report() {
-            StringBuilder sb = new StringBuilder("DrainTest diagnostics: started=").append(started.get())
+            StringBuilder sb = new StringBuilder("DrainTest diagnostics: short responses=").append(shortResponses.get())
+                    .append(", read=").append(READ).append(", started=").append(started.get())
                     .append(", succeeded=").append(succeeded.get())
                     .append(", failed=").append(failed.get())
                     .append(", peak pending requests when sending=").append(peakPending.get())
@@ -399,6 +428,7 @@ public class DrainTest {
             if (eventCount.get() > MAX_EVENTS) {
                 sb.append("  ... ").append(eventCount.get() - MAX_EVENTS).append(" more events not recorded");
             }
+            shortResponseEvents.forEach(e -> sb.append("\n  ").append(e));
             return sb.toString();
         }
     }
