@@ -63,6 +63,18 @@ public class FrameRecorder extends Handler {
         }
     }
 
+    /** Adds an event that is not a frame (for example the lifecycle of a stream) in the same log, in order. */
+    public void event(String channelDescription, String type, String details) {
+        String line = System.nanoTime() + "\t" + Thread.currentThread().getName() + "\t" + channelDescription
+                + " OUTBOUND " + type + ": " + details;
+        synchronized (lines) {
+            if (lines.size() >= max) {
+                lines.pollFirst();
+            }
+            lines.addLast(line);
+        }
+    }
+
     public void clear() {
         synchronized (lines) {
             lines.clear();

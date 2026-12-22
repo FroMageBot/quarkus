@@ -152,6 +152,10 @@ public class Attribution {
             } else {
                 respond.run();
             }
+        }).connectionHandler(conn -> {
+            if (recorder != null && conn instanceof ConnectionBase c) {
+                traceStreams(c.channel());
+            }
         }).listen().await(30, TimeUnit.SECONDS);
         int port = server.actualPort();
 
@@ -308,6 +312,36 @@ public class Attribution {
         vertx.cancelTimer(timer);
         server.close().await(30, TimeUnit.SECONDS);
         vertx.close().await(30, TimeUnit.SECONDS);
+    }
+
+    /** Records, in the frame log, when Netty adds, activates, half closes and closes each stream of the connection. */
+    static void traceStreams(Channel channel) {
+        Http2ConnectionHandler handler = channel.pipeline().get(Http2ConnectionHandler.class);
+        if (handler == null) {
+            System.out.println("PROBE no Http2ConnectionHandler to trace the streams, pipeline=" + channel.pipeline().names());
+            return;
+        }
+        String description = channel.toString();
+        io.netty.handler.codec.http2.Http2Connection connection = handler.connection();
+        connection.addListener(new io.netty.handler.codec.http2.Http2ConnectionAdapter() {
+            @Override
+            public void onStreamActive(io.netty.handler.codec.http2.Http2Stream stream) {
+                recorder.event(description, "STREAM_ACTIVE", "streamId=" + stream.id() + " active="
+                        + connection.numActiveStreams());
+            }
+
+            @Override
+            public void onStreamHalfClosed(io.netty.handler.codec.http2.Http2Stream stream) {
+                recorder.event(description, "STREAM_HALF_CLOSED", "streamId=" + stream.id() + " active="
+                        + connection.numActiveStreams());
+            }
+
+            @Override
+            public void onStreamClosed(io.netty.handler.codec.http2.Http2Stream stream) {
+                recorder.event(description, "STREAM_CLOSED", "streamId=" + stream.id() + " active="
+                        + connection.numActiveStreams());
+            }
+        });
     }
 
     static int nettyActiveStreams(Channel channel) {

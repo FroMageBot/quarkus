@@ -44,12 +44,30 @@ def main(path):
     refusals = []
     peak_srv = 0
     peak_cli = 0
+    netty_at_refusal = []
     pending_headers = {}  # server: streamId -> (ts, open_before) for the last inbound HEADERS
     cli_hdr_before = {}
+    netty_open = {}   # streamId -> ts of STREAM_ACTIVE (Netty's own view of the server connection)
+    netty_closed = {}
     for ts, thread, cid, l, r, direction, typ, rest in events:
         server = l.endswith(':' + port)
         sid = kv(rest, 'streamId')
         end = kv(rest, 'endStream') == 'true'
+        if server and typ == 'STREAM_ACTIVE':
+            netty_open[sid] = ts
+            continue
+        if server and typ == 'STREAM_CLOSED':
+            netty_open.pop(sid, None)
+            netty_closed[sid] = ts
+            continue
+        if server and typ == 'RST_STREAM' and direction == 'OUTBOUND' and kv(rest, 'errorCode') == '7':
+            # what does Netty hold at this moment, and what do the frames say about each of those streams
+            held = []
+            for o_sid, o_ts in netty_open.items():
+                ended = srv_end.get(o_sid)
+                held.append((o_sid, 'final DATA logged %dus ago' % ((ts - ended) // 1000) if ended else 'final DATA not logged',
+                             'client got END_STREAM' if o_sid in cli_end else 'client has not got END_STREAM'))
+            netty_at_refusal.append((sid, len(netty_open), held))
         if server:
             if direction == 'INBOUND' and typ == 'HEADERS':
                 pending_headers[sid] = (ts, len(open_srv))
@@ -95,6 +113,33 @@ def main(path):
         print('  stream %s: server open before=%s, client open when sent=%s; last closes before the refusal (us before HEADERS arrived):'
               % (x['sid'], x['srv_open_before'], x['cli_open_at_send']))
         print('    ', ['%s:%dus' % (s, (x['ts_headers'] - t) // 1000) for t, s in x['recent']])
+
+    if netty_at_refusal:
+        dist = collections.Counter(n for _, n, _ in netty_at_refusal)
+        print("streams that Netty itself counts as active (STREAM_ACTIVE minus STREAM_CLOSED) when it refuses: %s"
+              % sorted(dist.items()))
+        # the streams Netty holds although the server has already written the last frame
+        kinds = collections.Counter()
+        for _, _, held in netty_at_refusal:
+            for _, a, b in held:
+                kinds[(a.split(' ago')[0].split(' ')[0] + ' ' + a.split(' ')[1] if a.startswith('final DATA logged') else a, b)] += 1
+        print('what the streams held by Netty at the refusals are (frames: final DATA logged / client got END_STREAM):')
+        for k, v in kinds.most_common():
+            print('   %6d  %s' % (v, k))
+        for sid, n, held in netty_at_refusal[:3]:
+            late = [h for h in held if h[1].startswith('final DATA logged')]
+            print('  refusal of stream %s: Netty active=%d; of those the server had already logged the final DATA of %d: %s'
+                  % (sid, n, len(late), late[:6]))
+    # delays between the last frame of a stream and the moment Netty frees its slot
+    d1 = sorted((netty_closed[x] - srv_end[x]) // 1000 for x in netty_closed if x in srv_end)
+    d2 = sorted((netty_closed[x] - cli_end[x]) // 1000 for x in netty_closed if x in cli_end)
+    def pct(d, q):
+        return d[min(len(d) - 1, int(len(d) * q))] if d else None
+    if d1:
+        print('server final DATA logged -> Netty STREAM_CLOSED (us): median=%s p99=%s max=%s negative=%d' % (pct(d1, .5), pct(d1, .99), d1[-1], sum(1 for x in d1 if x < 0)))
+    if d2:
+        print('client got END_STREAM -> Netty STREAM_CLOSED (us): median=%s p99=%s max=%s; closed AFTER the client got the end of the response: %d of %d'
+              % (pct(d2, .5), pct(d2, .99), d2[-1], sum(1 for x in d2 if x > 0), len(d2)))
 
     short = [(sid, s) for sid, s in srv_sum.items() if sid in srv_end and s != 100000]
     cshort = [(sid, cli_sum.get(sid, 0), srv_sum.get(sid, 0)) for sid in cli_end if cli_sum.get(sid, 0) != srv_sum.get(sid, 0)]
