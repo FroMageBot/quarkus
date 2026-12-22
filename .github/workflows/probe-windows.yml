@@ -52,19 +52,28 @@ jobs:
         env:
           MAVEN_OPTS: -Xmx3g
         run: |
-          mvn -B -f .github/probe/pom.xml exec:java -Drounds=10 -Dframes=true -Dnetty=true -Dnetty.modes=nodelay-same-flush,nodelay-uniform-same-flush,nodelay-uniform-headers-flush-worker -Dframes.dir=frames-netty 2>&1 | tee probe-netty.log
+          mvn -B -f .github/probe/pom.xml exec:java -Drounds=5 -Dframes=true -Dnetty=true -Dnetty.modes=same-flush -Dframes.dir=frames-netty 2>&1 | tee probe-netty.log
           mkdir -p frames-netty
           cp -r .github/probe/frames-netty/. frames-netty/ 2>/dev/null || true
           ls -la frames-netty || true
+      - name: Run the probe with the Vert.x multiplex server over cleartext HTTP/2 (no TLS), frames recorded
+        env:
+          MAVEN_OPTS: -Xmx3g
+        run: |
+          mvn -B -f .github/probe/pom.xml exec:java -Drounds=${{ github.event.inputs.rounds || '15' }} -Dframes=true -Dprobe.tls=false -Dframes.dir=frames-cleartext 2>&1 | tee probe-cleartext.log
+          mkdir -p frames-cleartext
+          cp -r .github/probe/frames-cleartext/. frames-cleartext/ 2>/dev/null || true
       - name: Analyse the frames
         run: |
           {
             echo '### Probe on ${{ matrix.os }}'
             echo '```'
             grep -E "PROBE RESULT|PROBE round" probe.log | sed 's/^.*PROBE //' | cut -c1-300
+            echo '--- Vert.x multiplex server over cleartext HTTP/2:'
+            grep -E "PROBE RESULT|PROBE round" probe-cleartext.log | sed 's/^.*PROBE //' | cut -c1-300
             echo '--- Netty only server:'
             grep -E "PROBE RESULT|PROBE round" probe-netty.log | sed 's/^.*PROBE //' | cut -c1-300
-            for f in frames/*.gz frames-netty/*.gz; do
+            for f in frames/*.gz frames-netty/*.gz frames-cleartext/*.gz; do
               [ -f "$f" ] || continue
               echo "--- $f"
               python3 .github/probe/analyze.py "$f"
@@ -79,5 +88,7 @@ jobs:
           path: |
             probe.log
             probe-netty.log
+            probe-cleartext.log
             frames
             frames-netty
+            frames-cleartext

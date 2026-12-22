@@ -66,7 +66,7 @@ public class Attribution {
         String name() {
             return "server=" + (netty != null ? "netty-only:" + netty : serverMux ? "multiplex" : "legacy") + " client=" + client.name().toLowerCase()
                     + " handler=" + (blocking ? "worker" : "eventloop") + " cap=" + (cap == 0 ? "none" : cap)
-                    + " write=" + (split ? "write+end" : "end(buffer)");
+                    + " write=" + (split ? "write+end" : "end(buffer)") + (TLS ? "" : " cleartext");
         }
     }
 
@@ -74,6 +74,8 @@ public class Attribution {
     // dumped to frames/ when the round has failures (or always with -Dframes.always=true)
     static final boolean FRAMES = Boolean.getBoolean("frames");
     static final boolean FRAMES_ALWAYS = Boolean.getBoolean("frames.always");
+    // -Dprobe.tls=false: HTTP/2 over cleartext TCP (prior knowledge), to find out if TLS takes part in the problem
+    static final boolean TLS = !"false".equals(System.getProperty("probe.tls"));
     static FrameRecorder recorder;
     static final AtomicInteger stacks = new AtomicInteger();
     static int dumps;
@@ -136,8 +138,8 @@ public class Attribution {
         HttpServerOptions serverOptions = new HttpServerOptions()
                 .setPort(0)
                 .setHost("localhost")
-                .setSsl(true)
-                .setUseAlpn(true)
+                .setSsl(TLS)
+                .setUseAlpn(TLS)
                 .setKeyCertOptions(cert.keyCertOptions())
                 .setInitialSettings(new Http2Settings().setMaxConcurrentStreams(MAX_STREAMS))
                 .setLogActivity(FRAMES)
@@ -251,9 +253,10 @@ public class Attribution {
                     HttpClient client = vertx.createHttpClient(new HttpClientOptions()
                             .setDefaultHost("localhost")
                             .setDefaultPort(port)
-                            .setSsl(true)
+                            .setSsl(TLS)
                             .setTrustAll(true)
-                            .setUseAlpn(true)
+                            .setUseAlpn(TLS)
+                            .setHttp2ClearTextUpgrade(false)
                             .setProtocolVersion(HttpVersion.HTTP_2)
                             .setLogActivity(FRAMES)
                             .setHttp2MultiplexImplementation(s.client() == Client.VERTX_MULTIPLEX));
