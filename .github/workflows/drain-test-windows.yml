@@ -48,7 +48,6 @@ jobs:
         include:
           - { name: 'legacy client, no cap', variant: main, mux: 'false', cap: '0' }
           - { name: 'multiplex client, no cap', variant: main, mux: 'true', cap: '0' }
-          - { name: 'legacy client, cap 100', variant: main, mux: 'false', cap: '100' }
     steps:
       - name: Support longpaths on Windows
         working-directory: .

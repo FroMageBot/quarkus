@@ -62,7 +62,7 @@ public class DrainTest {
     @RegisterExtension
     static QuarkusExtensionTest test = new QuarkusExtensionTest()
             .setArchiveProducer(() -> ShrinkWrap.create(JavaArchive.class)
-                    .addClasses(MyEndpoint.class, BytesData.class, Data.class, DataBodyWriter.class)
+                    .addClasses(MyEndpoint.class, BytesData.class, Data.class, DataBodyWriter.class, StreamTracer.class)
                     .addAsResource("server-keystore.jks"))
             .overrideConfigKey("quarkus.http.ssl.certificate.key-store-file", "server-keystore.jks")
             .overrideConfigKey("quarkus.http.ssl.certificate.key-store-password", "secret")
@@ -189,6 +189,20 @@ public class DrainTest {
 
         private final ArrayDeque<String> lines = new ArrayDeque<>();
         private final SimpleFormatter formatter = new SimpleFormatter();
+        /** When the final DATA frame of each stream was logged. */
+        final java.util.concurrent.ConcurrentHashMap<String, Long> finalData = new java.util.concurrent.ConcurrentHashMap<>();
+        final java.util.concurrent.atomic.AtomicInteger stacks = new java.util.concurrent.atomic.AtomicInteger();
+
+        void event(String channelDescription, String type, String details) {
+            String line = System.nanoTime() + "\t" + Thread.currentThread().getName() + "#" + Thread.currentThread().getId()
+                    + "\t" + channelDescription + " OUTBOUND " + type + ": " + details;
+            synchronized (lines) {
+                if (lines.size() >= 2_500_000) {
+                    lines.pollFirst();
+                }
+                lines.addLast(line);
+            }
+        }
 
         static synchronized void installOnce() {
             if (strongReference == null) {
@@ -206,7 +220,14 @@ public class DrainTest {
             if (bytes > 0) {
                 message = message.substring(0, bytes);
             }
-            String line = System.nanoTime() + "\t" + Thread.currentThread().getName() + "\t" + message;
+            long now = System.nanoTime();
+            if (message.contains("OUTBOUND DATA") && message.contains("endStream=true")) {
+                int i = message.indexOf("streamId=");
+                if (i > 0) {
+                    finalData.put(message.substring(i + 9, message.indexOf(' ', i)), now);
+                }
+            }
+            String line = now + "\t" + Thread.currentThread().getName() + "#" + Thread.currentThread().getId() + "\t" + message;
             synchronized (lines) {
                 if (lines.size() >= 2_500_000) {
                     lines.pollFirst();
@@ -219,6 +240,8 @@ public class DrainTest {
             synchronized (lines) {
                 lines.clear();
             }
+            finalData.clear();
+            stacks.set(0);
         }
 
         void dump(String name, String meta) throws IOException {
@@ -396,6 +419,62 @@ public class DrainTest {
     }
 
     private static final Data DATA = new BytesData(new byte[100_000]);
+
+    /**
+     * TEMPORARY investigation: records, in the log of the frames, when Netty adds and closes each stream of the connections
+     * of the server, and the stack trace of the streams that are closed long after their final DATA frame was written.
+     */
+    @ApplicationScoped
+    public static class StreamTracer {
+
+        private final java.util.Set<Object> traced = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+        public void init(@jakarta.enterprise.event.Observes io.vertx.ext.web.Router router) {
+            router.route().order(-1000).handler(ctx -> {
+                HttpConnection connection = ctx.request().connection();
+                if (connection instanceof io.vertx.core.net.impl.ConnectionBase base && traced.add(base)) {
+                    trace(base.channel());
+                }
+                ctx.next();
+            });
+        }
+
+        private void trace(io.netty.channel.Channel channel) {
+            io.netty.handler.codec.http2.Http2ConnectionHandler handler = channel.pipeline()
+                    .get(io.netty.handler.codec.http2.Http2ConnectionHandler.class);
+            if (handler == null) {
+                System.err.println("DrainTest: no Http2ConnectionHandler to trace the streams");
+                return;
+            }
+            String description = channel.toString();
+            io.netty.handler.codec.http2.Http2Connection connection = handler.connection();
+            FrameRecorder recorder = FrameRecorder.INSTANCE;
+            connection.addListener(new io.netty.handler.codec.http2.Http2ConnectionAdapter() {
+                @Override
+                public void onStreamActive(io.netty.handler.codec.http2.Http2Stream stream) {
+                    recorder.event(description, "STREAM_ACTIVE", "streamId=" + stream.id() + " active="
+                            + connection.numActiveStreams());
+                }
+
+                @Override
+                public void onStreamClosed(io.netty.handler.codec.http2.Http2Stream stream) {
+                    Long fin = recorder.finalData.remove(Integer.toString(stream.id()));
+                    if (fin != null && System.nanoTime() - fin > 2_000_000L && recorder.stacks.incrementAndGet() <= 40) {
+                        StackTraceElement[] st = Thread.currentThread().getStackTrace();
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 2; i < Math.min(st.length, 90); i++) {
+                            sb.append(st[i].getClassName().replaceAll("^.*\\.", "")).append('.').append(st[i].getMethodName())
+                                    .append(':').append(st[i].getLineNumber()).append(';');
+                        }
+                        recorder.event(description, "STACK", "streamId=" + stream.id() + " lagUs="
+                                + (System.nanoTime() - fin) / 1000 + " stack=" + sb);
+                    }
+                    recorder.event(description, "STREAM_CLOSED", "streamId=" + stream.id() + " active="
+                            + connection.numActiveStreams());
+                }
+            });
+        }
+    }
 
     @Path("/test")
     public static class MyEndpoint {
