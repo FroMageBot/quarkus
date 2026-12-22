@@ -13,7 +13,7 @@ on:
     inputs:
       rounds:
         description: 'Rounds of 10000 requests per combination'
-        default: '10'
+        default: '15'
 
 permissions:
   contents: read
@@ -40,18 +40,32 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - name: Run the probe
+      - name: Run the probe with the HTTP/2 frames recorded
+        env:
+          MAVEN_OPTS: -Xmx3g
         run: |
-          mvn -B -f .github/probe/pom.xml compile exec:java -Drounds=${{ github.event.inputs.rounds || '10' }} 2>&1 | tee probe.log
+          mvn -B -f .github/probe/pom.xml compile exec:java -Drounds=${{ github.event.inputs.rounds || '15' }} -Dframes=true 2>&1 | tee probe.log
+          mkdir -p frames
+          cp -r .github/probe/frames/. frames/ 2>/dev/null || true
+          ls -la frames || true
+      - name: Analyse the frames
+        run: |
           {
             echo '### Probe on ${{ matrix.os }}'
             echo '```'
-            grep "PROBE RESULT" probe.log | sed 's/^.*PROBE RESULT //'
+            grep -E "PROBE RESULT|PROBE round" probe.log | sed 's/^.*PROBE //' | cut -c1-300
+            for f in frames/*.gz; do
+              [ -f "$f" ] || continue
+              echo "--- $f"
+              python3 .github/probe/analyze.py "$f"
+            done
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: probe-${{ matrix.os }}
-          path: probe.log
+          path: |
+            probe.log
+            frames

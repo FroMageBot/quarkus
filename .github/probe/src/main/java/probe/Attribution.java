@@ -66,8 +66,23 @@ public class Attribution {
         }
     }
 
+    // -Dframes=true: only the scenario that gets refused streams, with the HTTP/2 frames of each round recorded and
+    // dumped to frames/ when the round has failures (or always with -Dframes.always=true)
+    static final boolean FRAMES = Boolean.getBoolean("frames");
+    static final boolean FRAMES_ALWAYS = Boolean.getBoolean("frames.always");
+    static FrameRecorder recorder;
+    static int dumps;
+
     public static void main(String[] args) throws Exception {
         System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
+        if (FRAMES) {
+            recorder = FrameRecorder.install(3_000_000);
+            System.out.println("PROBE java=" + System.getProperty("java.version") + " os=" + System.getProperty("os.name")
+                    + " rounds=" + ROUNDS + " requests=" + REQUESTS + " (frames)");
+            run(new Scenario(true, Client.VERTX_LEGACY, true, 0, false));
+            System.out.println("PROBE done");
+            System.exit(0);
+        }
         System.out.println("PROBE java=" + System.getProperty("java.version") + " os=" + System.getProperty("os.name")
                 + " rounds=" + ROUNDS + " requests=" + REQUESTS);
         for (boolean serverMux : new boolean[] { true, false }) {
@@ -113,6 +128,7 @@ public class Attribution {
                 .setUseAlpn(true)
                 .setKeyCertOptions(cert.keyCertOptions())
                 .setInitialSettings(new Http2Settings().setMaxConcurrentStreams(MAX_STREAMS))
+                .setLogActivity(FRAMES)
                 .setHttp2MultiplexImplementation(s.serverMux());
         HttpServer server = vertx.createHttpServer(serverOptions).requestHandler(req -> {
             appPeak.accumulateAndGet(appActive.incrementAndGet(), Math::max);
@@ -163,6 +179,9 @@ public class Attribution {
         long totalOther = 0;
         int maxResidual = 0;
         for (int round = 1; round <= ROUNDS; round++) {
+            if (recorder != null) {
+                recorder.clear();
+            }
             serverChannel.set(null);
             CountDownLatch latch = new CountDownLatch(REQUESTS);
             AtomicInteger ok = new AtomicInteger();
@@ -204,6 +223,7 @@ public class Attribution {
                             .setTrustAll(true)
                             .setUseAlpn(true)
                             .setProtocolVersion(HttpVersion.HTTP_2)
+                            .setLogActivity(FRAMES)
                             .setHttp2MultiplexImplementation(s.client() == Client.VERTX_MULTIPLEX));
                     for (int i = 0; i < REQUESTS; i++) {
                         inFlight.acquire();
@@ -265,6 +285,13 @@ public class Attribution {
             if (other > 0) {
                 roundsWithOther++;
                 totalOther += other;
+            }
+            if (recorder != null && (!failures.isEmpty() || FRAMES_ALWAYS) && dumps < 3) {
+                dumps++;
+                java.nio.file.Path file = java.nio.file.Path.of("frames", "round-" + round + ".log.gz");
+                recorder.dump(file, "serverPort=" + port + " round=" + round + " scenario=" + s.name() + " refused="
+                        + refused + " other=" + other + " ok=" + ok.get());
+                System.out.println("PROBE frames dumped to " + file + " (" + recorder.size() + " lines)");
             }
             if (!failures.isEmpty()) {
                 System.out.println("PROBE round " + round + " [" + s.name() + "] ok=" + ok.get() + " failures="

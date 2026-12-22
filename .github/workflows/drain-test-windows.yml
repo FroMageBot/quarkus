@@ -47,11 +47,8 @@ jobs:
         # client: the implementation of the HTTP/2 client (drain.mux); cap: maximum requests in flight (drain.cap, 0 = none)
         include:
           - { name: 'legacy client, no cap', variant: main, mux: 'false', cap: '0' }
-          - { name: 'legacy client, cap 128', variant: main, mux: 'false', cap: '128' }
+          - { name: 'multiplex client, no cap', variant: main, mux: 'true', cap: '0' }
           - { name: 'legacy client, cap 100', variant: main, mux: 'false', cap: '100' }
-          - { name: 'legacy client, cap 64', variant: main, mux: 'false', cap: '64' }
-          - { name: 'multiplex client, cap 128', variant: main, mux: 'true', cap: '128' }
-          - { name: 'multiplex client, cap 100', variant: main, mux: 'true', cap: '100' }
     steps:
       - name: Support longpaths on Windows
         working-directory: .
@@ -101,6 +98,17 @@ jobs:
               grep -A40 "DrainTest diagnostics" "../drain-logs/run-$i.log" | head -80 || true
             fi
             cp -r "$MODULE/target/surefire-reports" "../drain-logs/surefire-reports-$i" 2>/dev/null || true
+            # HTTP/2 frames of the failed runs (recorded by DrainTest), analysed here; only the first ones are kept
+            for f in "$MODULE"/target/drain-frames/*.gz; do
+              [ -f "$f" ] || continue
+              echo "--- frames of run $i: $f"
+              python .github/probe/analyze.py "$f" 2>&1 | tee -a "../drain-logs/analysis.txt" | head -30
+              if [ "$(ls ../drain-logs/frames 2>/dev/null | wc -l)" -lt 3 ]; then
+                mkdir -p ../drain-logs/frames
+                cp "$f" "../drain-logs/frames/run-$i-$(basename "$f")"
+              fi
+            done
+            rm -rf "$MODULE/target/drain-frames"
             echo "::endgroup::"
           done
           echo "DrainTest failed in $failures out of $repeat runs"

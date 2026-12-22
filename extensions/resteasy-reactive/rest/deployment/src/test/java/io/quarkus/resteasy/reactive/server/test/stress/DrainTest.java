@@ -2,11 +2,16 @@ package io.quarkus.resteasy.reactive.server.test.stress;
 
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
+import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -16,6 +21,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+import java.util.logging.SimpleFormatter;
+import java.util.zip.GZIPOutputStream;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.ws.rs.GET;
@@ -54,7 +65,9 @@ public class DrainTest {
                     .addClasses(MyEndpoint.class, BytesData.class, Data.class, DataBodyWriter.class)
                     .addAsResource("server-keystore.jks"))
             .overrideConfigKey("quarkus.http.ssl.certificate.key-store-file", "server-keystore.jks")
-            .overrideConfigKey("quarkus.http.ssl.certificate.key-store-password", "secret");
+            .overrideConfigKey("quarkus.http.ssl.certificate.key-store-password", "secret")
+            // TEMPORARY investigation: log the HTTP/2 frames of the server (recorded by FrameRecorder)
+            .overrideConfigKey("quarkus.http.log-activity", "true");
 
     @Test
     void testAsyncHttp1() throws Exception {
@@ -86,6 +99,8 @@ public class DrainTest {
 
     private void runTest(String path, HttpClientOptions options) throws Exception {
         int num = 10_000;
+        FrameRecorder.installOnce();
+        FrameRecorder.INSTANCE.clear();
         Vertx vertx = Vertx.vertx();
         Diagnostics diagnostics = new Diagnostics();
         HttpClient client = vertx.httpClientBuilder()
@@ -139,6 +154,12 @@ public class DrainTest {
             }
 
             boolean completed = latch.await(RUN_TIMEOUT, TimeUnit.SECONDS);
+            if (!completed || failure.get() != null || sum.get() != 1_000_000_000L
+                    || Boolean.getBoolean("drain.frames.always")) {
+                FrameRecorder.INSTANCE.dump(path.replace('/', '_') + "-" + System.nanoTime() / 1_000_000 + ".log.gz",
+                        "serverPort=8444 path=" + path + " completed=" + completed + " sum=" + sum.get() + " failure="
+                                + failure.get());
+            }
             if (!completed || failure.get() != null) {
                 // The events are printed first, so that they are available even if the assertions below are not enough
                 // to understand the failure.
@@ -152,6 +173,81 @@ public class DrainTest {
         } finally {
             client.shutdown().await();
             vertx.close().await();
+        }
+    }
+
+    /**
+     * TEMPORARY investigation: keeps in memory the HTTP/2 frames logged by Netty (client and server), see
+     * .github/probe/analyze.py
+     */
+    static class FrameRecorder extends Handler {
+
+        static final String LOGGER = "io.netty.handler.codec.http2.Http2FrameLogger";
+        static final FrameRecorder INSTANCE = new FrameRecorder();
+        static Logger strongReference;
+        static int dumps;
+
+        private final ArrayDeque<String> lines = new ArrayDeque<>();
+        private final SimpleFormatter formatter = new SimpleFormatter();
+
+        static synchronized void installOnce() {
+            if (strongReference == null) {
+                strongReference = Logger.getLogger(LOGGER);
+                strongReference.setUseParentHandlers(false);
+                strongReference.setLevel(Level.ALL);
+                strongReference.addHandler(INSTANCE);
+            }
+        }
+
+        @Override
+        public void publish(LogRecord record) {
+            String message = formatter.formatMessage(record);
+            int bytes = message.indexOf(" bytes=");
+            if (bytes > 0) {
+                message = message.substring(0, bytes);
+            }
+            String line = System.nanoTime() + "\t" + Thread.currentThread().getName() + "\t" + message;
+            synchronized (lines) {
+                if (lines.size() >= 2_500_000) {
+                    lines.pollFirst();
+                }
+                lines.addLast(line);
+            }
+        }
+
+        void clear() {
+            synchronized (lines) {
+                lines.clear();
+            }
+        }
+
+        void dump(String name, String meta) throws IOException {
+            synchronized (FrameRecorder.class) {
+                if (dumps++ >= 1) {
+                    return;
+                }
+            }
+            java.nio.file.Path file = java.nio.file.Path.of("target", "drain-frames", name);
+            Files.createDirectories(file.getParent());
+            try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(
+                    new GZIPOutputStream(Files.newOutputStream(file)), StandardCharsets.UTF_8))) {
+                w.write("META\t" + meta + "\n");
+                synchronized (lines) {
+                    for (String l : lines) {
+                        w.write(l);
+                        w.write('\n');
+                    }
+                }
+            }
+            System.err.println("DrainTest frames dumped to " + file + " (" + lines.size() + " lines)");
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
         }
     }
 
@@ -281,6 +377,7 @@ public class DrainTest {
                 .setSsl(true)
                 .setTrustAll(true)
                 .setUseAlpn(true)
+                .setLogActivity(true)
                 .setProtocolVersion(HttpVersion.HTTP_2)
                 // The server and the clients of Quarkus use the multiplex implementation by default
                 // (quarkus.vertx.use-http2-multiplex-implementation): use the same here instead of the
