@@ -46,11 +46,11 @@ jobs:
       matrix:
         # client: the implementation of the HTTP/2 client (drain.mux); cap: maximum requests in flight (drain.cap, 0 = none)
         include:
-          # without the recording of the frames (trace=false), which slows the test down and hides the problem
-          - { name: 'TLS, default send buffer', variant: main, mux: 'false', cap: '0', tls: 'true', trace: 'false', sndbuf: '' }
-          - { name: 'TLS, send buffer 4MB', variant: main, mux: 'false', cap: '0', tls: 'true', trace: 'false', sndbuf: '4194304' }
-          - { name: 'TLS, send buffer 16KB', variant: main, mux: 'false', cap: '0', tls: 'true', trace: 'false', sndbuf: '16384' }
-          - { name: 'cleartext, default send buffer', variant: main, mux: 'false', cap: '0', tls: 'false', trace: 'false', sndbuf: '' }
+          # the truncated responses seen when the number of requests in flight is capped
+          - { name: 'cap 64, TLS, frames recorded', variant: main, mux: 'false', cap: '64', tls: 'true', trace: 'true', sndbuf: '' }
+          - { name: 'cap 64, TLS, no recording', variant: main, mux: 'false', cap: '64', tls: 'true', trace: 'false', sndbuf: '' }
+          - { name: 'cap 64, cleartext, no recording', variant: main, mux: 'false', cap: '64', tls: 'false', trace: 'false', sndbuf: '' }
+          - { name: 'cap 64, TLS, send buffer 4MB, no recording', variant: main, mux: 'false', cap: '64', tls: 'true', trace: 'false', sndbuf: '4194304' }
     steps:
       - name: Support longpaths on Windows
         working-directory: .
@@ -86,7 +86,7 @@ jobs:
         run: mvn $TEST_ARGS -Dquickly -DskipTests -Dno-format -pl $MODULE -am install
       - name: Run DrainTest
         run: |
-          repeat="${{ github.event.inputs.repeat || '30' }}"
+          repeat="${{ github.event.inputs.repeat || '20' }}"
           mkdir -p ../drain-logs
           failures=0
           for i in $(seq 1 "$repeat"); do
@@ -123,5 +123,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: drain-logs-${{ matrix.tls }}-${{ matrix.sndbuf || 'default' }}
+          name: drain-logs-cap${{ matrix.cap }}-tls${{ matrix.tls }}-trace${{ matrix.trace }}-${{ matrix.sndbuf || 'default' }}
           path: drain-logs
