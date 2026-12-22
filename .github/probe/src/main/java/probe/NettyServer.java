@@ -41,8 +41,19 @@ final class NettyServer implements AutoCloseable {
     private final EventLoopGroup group = new MultiThreadIoEventLoopGroup(NioIoHandler.newFactory());
     private Channel server;
 
-    int start(SelfSignedCertificate cert, int maxStreams, boolean logFrames, byte[] body,
+    /**
+     * How the response is written (the way Vert.x does it is "headers-flush, data, worker"): "same-flush" writes the
+     * HEADERS and the DATA and flushes once; "headers-flush" flushes the HEADERS and then writes and flushes the DATA;
+     * the "-worker" variants do it from another thread than the event loop of the connection.
+     */
+    static final String[] MODES = { "same-flush", "headers-flush", "same-flush-worker", "headers-flush-worker" };
+
+    private final java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(4);
+
+    int start(SelfSignedCertificate cert, int maxStreams, boolean logFrames, byte[] body, String mode,
             Consumer<Channel> onConnection) throws Exception {
+        boolean headersFlush = mode.startsWith("headers-flush");
+        boolean worker = mode.endsWith("-worker");
         SslContext ssl = SslContextBuilder.forServer(new File(cert.certificatePath()), new File(cert.privateKeyPath()))
                 .sslProvider(SslProvider.JDK)
                 .applicationProtocolConfig(new ApplicationProtocolConfig(ApplicationProtocolConfig.Protocol.ALPN,
@@ -72,10 +83,23 @@ final class NettyServer implements AutoCloseable {
                                             @Override
                                             public void channelRead(ChannelHandlerContext c, Object msg) {
                                                 if (msg instanceof Http2HeadersFrame) {
-                                                    c.write(new DefaultHttp2HeadersFrame(new DefaultHttp2Headers()
-                                                            .status("200").setInt("content-length", body.length)));
-                                                    c.writeAndFlush(
-                                                            new DefaultHttp2DataFrame(Unpooled.wrappedBuffer(body), true));
+                                                    Runnable respond = () -> {
+                                                        DefaultHttp2HeadersFrame headers = new DefaultHttp2HeadersFrame(
+                                                                new DefaultHttp2Headers().status("200").setInt("content-length",
+                                                                        body.length));
+                                                        if (headersFlush) {
+                                                            c.writeAndFlush(headers);
+                                                        } else {
+                                                            c.write(headers);
+                                                        }
+                                                        c.writeAndFlush(new DefaultHttp2DataFrame(
+                                                                Unpooled.wrappedBuffer(body), true));
+                                                    };
+                                                    if (worker) {
+                                                        workers.execute(respond);
+                                                    } else {
+                                                        respond.run();
+                                                    }
                                                 }
                                             }
                                         });
@@ -92,6 +116,7 @@ final class NettyServer implements AutoCloseable {
     @Override
     public void close() throws Exception {
         server.close().sync();
+        workers.shutdownNow();
         group.shutdownGracefully(0, 1, java.util.concurrent.TimeUnit.SECONDS).sync();
     }
 }

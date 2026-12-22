@@ -58,13 +58,13 @@ public class Attribution {
         VERTX_LEGACY, VERTX_MULTIPLEX, JDK
     }
 
-    record Scenario(boolean serverMux, Client client, boolean blocking, int cap, boolean split, boolean netty) {
+    record Scenario(boolean serverMux, Client client, boolean blocking, int cap, boolean split, String netty) {
         Scenario(boolean serverMux, Client client, boolean blocking, int cap, boolean split) {
-            this(serverMux, client, blocking, cap, split, false);
+            this(serverMux, client, blocking, cap, split, null);
         }
 
         String name() {
-            return "server=" + (netty ? "netty-only" : serverMux ? "multiplex" : "legacy") + " client=" + client.name().toLowerCase()
+            return "server=" + (netty != null ? "netty-only:" + netty : serverMux ? "multiplex" : "legacy") + " client=" + client.name().toLowerCase()
                     + " handler=" + (blocking ? "worker" : "eventloop") + " cap=" + (cap == 0 ? "none" : cap)
                     + " write=" + (split ? "write+end" : "end(buffer)");
         }
@@ -84,7 +84,10 @@ public class Attribution {
             System.out.println("PROBE java=" + System.getProperty("java.version") + " os=" + System.getProperty("os.name")
                     + " rounds=" + ROUNDS + " requests=" + REQUESTS + " (frames)");
             if (Boolean.getBoolean("netty")) {
-                run(new Scenario(true, Client.VERTX_LEGACY, true, 0, false, true));
+                for (String mode : NettyServer.MODES) {
+                    dumps = 0;
+                    run(new Scenario(true, Client.VERTX_LEGACY, true, 0, false, mode));
+                }
             } else {
                 run(new Scenario(true, Client.VERTX_LEGACY, true, 0, false));
             }
@@ -141,9 +144,9 @@ public class Attribution {
         HttpServer server = null;
         NettyServer nettyServer = null;
         int port;
-        if (s.netty()) {
+        if (s.netty() != null) {
             nettyServer = new NettyServer();
-            port = nettyServer.start(cert, (int) MAX_STREAMS, FRAMES, DATA.getBytes(), channel -> {
+            port = nettyServer.start(cert, (int) MAX_STREAMS, FRAMES, DATA.getBytes(), s.netty(), channel -> {
                 serverChannel.set(channel);
                 if (recorder != null) {
                     traceStreams(channel);
