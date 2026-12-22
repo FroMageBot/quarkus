@@ -52,7 +52,7 @@ jobs:
         env:
           MAVEN_OPTS: -Xmx3g
         run: |
-          mvn -B -f .github/probe/pom.xml exec:java -Drounds=10 -Dframes=true -Dnetty=true -Dnetty.modes=same-flush,uniform-same-flush,uniform-headers-flush-worker -Dframes.dir=frames-netty 2>&1 | tee probe-netty.log
+          mvn -B -f .github/probe/pom.xml exec:java -Drounds=10 -Dframes=true -Dframes.always=true -Dnetty=true -Dnetty.modes=same-flush,uniform-same-flush,uniform-headers-flush-worker -Dframes.dir=frames-netty 2>&1 | tee probe-netty.log
           mkdir -p frames-netty
           cp -r .github/probe/frames-netty/. frames-netty/ 2>/dev/null || true
           ls -la frames-netty || true

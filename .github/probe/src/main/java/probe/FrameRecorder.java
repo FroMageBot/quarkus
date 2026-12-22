@@ -22,6 +22,9 @@ public class FrameRecorder extends Handler {
 
     static final String LOGGER = "io.netty.handler.codec.http2.Http2FrameLogger";
 
+    /** When the final DATA frame of each stream was logged (the server side: the only one that sends DATA). */
+    final java.util.concurrent.ConcurrentHashMap<String, Long> finalData = new java.util.concurrent.ConcurrentHashMap<>();
+
     private final int max;
     private final ArrayDeque<String> lines = new ArrayDeque<>();
     private final SimpleFormatter formatter = new SimpleFormatter();
@@ -54,7 +57,14 @@ public class FrameRecorder extends Handler {
             // the content of the DATA frames is not needed
             message = message.substring(0, bytes);
         }
-        String line = System.nanoTime() + "\t" + Thread.currentThread().getName() + "\t" + message;
+        long now = System.nanoTime();
+        if (message.contains("OUTBOUND DATA") && message.contains("endStream=true")) {
+            int i = message.indexOf("streamId=");
+            if (i > 0) {
+                finalData.put(message.substring(i + 9, message.indexOf(' ', i)), now);
+            }
+        }
+        String line = now + "\t" + Thread.currentThread().getName() + "\t" + message;
         synchronized (lines) {
             if (lines.size() >= max) {
                 lines.pollFirst();

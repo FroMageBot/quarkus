@@ -47,12 +47,16 @@ def main(path):
     netty_at_refusal = []
     pending_headers = {}  # server: streamId -> (ts, open_before) for the last inbound HEADERS
     cli_hdr_before = {}
+    stacks = []
     netty_open = {}   # streamId -> ts of STREAM_ACTIVE (Netty's own view of the server connection)
     netty_closed = {}
     for ts, thread, cid, l, r, direction, typ, rest in events:
         server = l.endswith(':' + port)
         sid = kv(rest, 'streamId')
         end = kv(rest, 'endStream') == 'true'
+        if server and typ == 'STACK':
+            stacks.append((kv(rest, 'streamId'), kv(rest, 'lagUs'), rest.split('stack=', 1)[1] if 'stack=' in rest else ''))
+            continue
         if server and typ == 'STREAM_ACTIVE':
             netty_open[sid] = ts
             continue
@@ -140,6 +144,17 @@ def main(path):
     if d2:
         print('client got END_STREAM -> Netty STREAM_CLOSED (us): median=%s p99=%s max=%s; closed AFTER the client got the end of the response: %d of %d'
               % (pct(d2, .5), pct(d2, .99), d2[-1], sum(1 for x in d2 if x > 0), len(d2)))
+
+    if stacks:
+        print('stack traces taken when Netty closed a stream more than 2ms after its final DATA frame (%d):' % len(stacks))
+        noise = ('Promise', 'Notifier', 'Aggregator')
+        sig = collections.Counter(';'.join([fr for fr in st.split(';') if fr and not any(n in fr for n in noise)][:22])
+                                  for _, _, st in stacks)
+        for k, v in sig.most_common(4):
+            print('  %d x' % v)
+            for fr in k.split(';'):
+                if fr:
+                    print('       ' + fr)
 
     short = [(sid, s) for sid, s in srv_sum.items() if sid in srv_end and s != 100000]
     cshort = [(sid, cli_sum.get(sid, 0), srv_sum.get(sid, 0)) for sid in cli_end if cli_sum.get(sid, 0) != srv_sum.get(sid, 0)]

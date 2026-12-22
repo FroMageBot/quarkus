@@ -75,6 +75,7 @@ public class Attribution {
     static final boolean FRAMES = Boolean.getBoolean("frames");
     static final boolean FRAMES_ALWAYS = Boolean.getBoolean("frames.always");
     static FrameRecorder recorder;
+    static final AtomicInteger stacks = new AtomicInteger();
     static int dumps;
 
     public static void main(String[] args) throws Exception {
@@ -210,6 +211,8 @@ public class Attribution {
         for (int round = 1; round <= ROUNDS; round++) {
             if (recorder != null) {
                 recorder.clear();
+                recorder.finalData.clear();
+                stacks.set(0);
             }
             serverChannel.set(null);
             CountDownLatch latch = new CountDownLatch(REQUESTS);
@@ -317,7 +320,8 @@ public class Attribution {
             }
             if (recorder != null && (!failures.isEmpty() || FRAMES_ALWAYS) && dumps < 3) {
                 dumps++;
-                java.nio.file.Path file = java.nio.file.Path.of(System.getProperty("frames.dir", "frames"), "round-" + round + ".log.gz");
+                java.nio.file.Path file = java.nio.file.Path.of(System.getProperty("frames.dir", "frames"),
+                        s.name().replaceAll("[^A-Za-z0-9]+", "_").replaceAll("^_+|_+$", "") + "-round-" + round + ".log.gz");
                 recorder.dump(file, "serverPort=" + port + " round=" + round + " scenario=" + s.name() + " refused="
                         + refused + " other=" + other + " ok=" + ok.get());
                 System.out.println("PROBE frames dumped to " + file + " (" + recorder.size() + " lines)");
@@ -367,6 +371,18 @@ public class Attribution {
 
             @Override
             public void onStreamClosed(io.netty.handler.codec.http2.Http2Stream stream) {
+                Long fin = recorder.finalData.remove(Integer.toString(stream.id()));
+                if (fin != null && System.nanoTime() - fin > 2_000_000L && stacks.incrementAndGet() <= 40) {
+                    // the stream is closed long after its final DATA frame was logged: where is this code running from?
+                    StackTraceElement[] st = Thread.currentThread().getStackTrace();
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 2; i < Math.min(st.length, 90); i++) {
+                        sb.append(st[i].getClassName().replaceAll("^.*\\.", "")).append('.').append(st[i].getMethodName())
+                                .append(':').append(st[i].getLineNumber()).append(';');
+                    }
+                    recorder.event(description, "STACK", "streamId=" + stream.id() + " lagUs="
+                            + (System.nanoTime() - fin) / 1000 + " stack=" + sb);
+                }
                 recorder.event(description, "STREAM_CLOSED", "streamId=" + stream.id() + " active="
                         + connection.numActiveStreams());
             }
