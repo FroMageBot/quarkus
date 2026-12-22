@@ -55,6 +55,11 @@ final class NettyServer implements AutoCloseable {
             Consumer<Channel> onConnection) throws Exception {
         // "uniform-": the byte distributor that Vert.x uses for its multiplex codec, instead of the default of Netty
         String mode = modeName;
+        // "nodelay-": TCP_NODELAY, which Vert.x enables by default (Netty does not)
+        boolean nodelay = mode.startsWith("nodelay-");
+        if (nodelay) {
+            mode = mode.substring("nodelay-".length());
+        }
         boolean uniform = mode.startsWith("uniform-");
         if (uniform) {
             mode = mode.substring("uniform-".length());
@@ -117,7 +122,7 @@ final class NettyServer implements AutoCloseable {
                             }
                         });
                     }
-                }).bind("localhost", 0).sync().channel();
+                }).childOption(io.netty.channel.ChannelOption.TCP_NODELAY, nodelay).bind("localhost", 0).sync().channel();
         return ((java.net.InetSocketAddress) server.localAddress()).getPort();
     }
 
