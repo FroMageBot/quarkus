@@ -46,10 +46,10 @@ jobs:
       matrix:
         # client: the implementation of the HTTP/2 client (drain.mux); cap: maximum requests in flight (drain.cap, 0 = none)
         include:
-          # the truncated responses seen when the number of requests in flight is capped: how the body is read (drain.read)
-          - { name: 'cap 64, cleartext, resp.body()', variant: main, mux: 'false', cap: '64', tls: 'false', trace: 'false', sndbuf: '', read: 'body' }
-          - { name: 'cap 64, cleartext, resp.handler()', variant: main, mux: 'false', cap: '64', tls: 'false', trace: 'false', sndbuf: '', read: 'handlers' }
-          - { name: 'cap 64, TLS, frames recorded, resp.body()', variant: main, mux: 'false', cap: '64', tls: 'true', trace: 'true', sndbuf: '', read: 'body' }
+          # truncated responses when the number of requests in flight is capped: do the requests share a Vert.x context (drain.ctx)?
+          - { name: 'cap 64, cleartext, one context per request', variant: main, mux: 'false', cap: '64', tls: 'false', trace: 'false', sndbuf: '', read: 'body', ctx: 'false' }
+          - { name: 'cap 64, cleartext, shared context', variant: main, mux: 'false', cap: '64', tls: 'false', trace: 'false', sndbuf: '', read: 'body', ctx: 'true' }
+          - { name: 'cap 64, TLS, shared context', variant: main, mux: 'false', cap: '64', tls: 'true', trace: 'false', sndbuf: '', read: 'body', ctx: 'true' }
     steps:
       - name: Support longpaths on Windows
         working-directory: .
@@ -90,7 +90,7 @@ jobs:
           failures=0
           for i in $(seq 1 "$repeat"); do
             echo "::group::DrainTest run $i/$repeat"
-            if mvn $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Ddrain.mux=${{ matrix.mux }} -Ddrain.cap=${{ matrix.cap }} -Ddrain.tls=${{ matrix.tls || 'true' }} -Ddrain.trace=${{ matrix.trace || 'true' }} -Ddrain.sndbuf=${{ matrix.sndbuf }} -Ddrain.read=${{ matrix.read || 'body' }} -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
+            if mvn $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Ddrain.mux=${{ matrix.mux }} -Ddrain.cap=${{ matrix.cap }} -Ddrain.tls=${{ matrix.tls || 'true' }} -Ddrain.trace=${{ matrix.trace || 'true' }} -Ddrain.sndbuf=${{ matrix.sndbuf }} -Ddrain.read=${{ matrix.read || 'body' }} -Ddrain.ctx=${{ matrix.ctx || 'false' }} -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
               echo "run $i: PASSED"
             else
               echo "run $i: FAILED"
@@ -122,5 +122,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: drain-logs-cap${{ matrix.cap }}-tls${{ matrix.tls }}-trace${{ matrix.trace }}-${{ matrix.sndbuf || 'default' }}-${{ matrix.read }}
+          name: drain-logs-cap${{ matrix.cap }}-tls${{ matrix.tls }}-trace${{ matrix.trace }}-${{ matrix.sndbuf || 'default' }}-${{ matrix.read }}-ctx${{ matrix.ctx }}
           path: drain-logs

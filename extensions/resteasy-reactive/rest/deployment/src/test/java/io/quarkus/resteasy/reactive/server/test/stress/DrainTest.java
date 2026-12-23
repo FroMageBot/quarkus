@@ -137,12 +137,13 @@ public class DrainTest {
             int cap = Integer.getInteger("drain.cap", 0);
             Semaphore inFlight = new Semaphore(cap > 0 ? cap : Integer.MAX_VALUE);
 
+            io.vertx.core.Context sharedContext = Boolean.getBoolean("drain.ctx") ? vertx.getOrCreateContext() : null;
             for (int i = 0; i < num; i++) {
                 inFlight.acquire();
                 int id = i;
                 diagnostics.requestStarted(id);
                 AtomicBoolean streamOpened = new AtomicBoolean();
-                client.request(HttpMethod.GET, path)
+                Runnable send = () -> client.request(HttpMethod.GET, path)
                         .compose(request -> {
                             // The request is created once the client has a stream (HTTP/2) or a connection (HTTP/1)
                             // available for it, as opposed to being queued.
@@ -182,6 +183,13 @@ public class DrainTest {
                             }
                             latch.countDown();
                         });
+                // TEMPORARY: drain.ctx=true starts all the requests from the same Vert.x context, instead of one new
+                // context per request (the requests are created from a thread that is not a Vert.x thread)
+                if (sharedContext != null) {
+                    sharedContext.runOnContext(v -> send.run());
+                } else {
+                    send.run();
+                }
             }
 
             boolean completed = latch.await(RUN_TIMEOUT, TimeUnit.SECONDS);
