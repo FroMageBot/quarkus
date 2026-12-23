@@ -239,8 +239,19 @@ public class DrainTest {
         static final long[] samplePending = new long[S];
         static final boolean[] sampleWritable = new boolean[S];
         static volatile int samples;
+        // one record per read of the server socket, taken right before the HTTP/2 codec decodes the bytes
+        static volatile int epoch;
+        static final int R = 600_000;
+        static final long[] readTime = new long[R];
+        static final int[] readActive = new int[R];
+        static final int[] readEntries = new int[R];
+        static final long[] readPending = new long[R];
+        static final int[] readBytes = new int[R];
+        static volatile int reads;
 
         static void reset() {
+            epoch++;
+            reads = 0;
             for (int i = 0; i < N; i++) {
                 clientEnd.set(i, 0);
                 serverClosed.set(i, 0);
@@ -289,14 +300,31 @@ public class DrainTest {
                     break;
                 }
             }
-            String server = idx < 0 ? "no sample"
-                    : "server sample " + (now - sampleTime[idx]) / 1000 + "us before: active=" + sampleActive[idx]
-                            + " outboundEntries=" + sampleEntries[idx] + " pendingBytes=" + samplePending[idx]
-                            + " writable=" + sampleWritable[idx];
+            // the reads of the server socket between the moment the client opened the stream and now
+            int n0 = Math.min(reads, R);
+            int best = -1;
+            int maxActive = -1;
+            StringBuilder window = new StringBuilder();
+            int shown = 0;
+            for (int i = n0 - 1; i >= 0 && readTime[i] >= openedAt - 1_000_000L; i--) {
+                if (readTime[i] <= now) {
+                    maxActive = Math.max(maxActive, readActive[i]);
+                    if (best < 0 || readActive[i] > readActive[best]) {
+                        best = i;
+                    }
+                    if (shown++ < 4) {
+                        window.append(" [read ").append((readTime[i] - openedAt) / 1000).append("us after open: ")
+                                .append(readBytes[i]).append(" bytes, active=").append(readActive[i])
+                                .append(" outboundEntries=").append(readEntries[i]).append(" pendingBytes=")
+                                .append(readPending[i]).append("]");
+                    }
+                }
+            }
+            String server = "server reads in the window: " + shown + ", max active streams=" + maxActive + window;
             refusals.add("refused stream " + streamId + " (client opened it " + (now - openedAt) / 1000
-                    + "us earlier, " + (openedAt - connectedAt) / 1_000_000 + " ms after connect, settings received "
-                    + (settingsAt == 0 ? "NOT YET" : ((openedAt - settingsAt) / 1_000_000 + " ms before it was opened"))
-                    + "): client open streams=" + clientOpen.get() + "; " + server);
+                    + "us earlier, " + (openedAt - connectedAt) / 1_000_000 + " ms after connect): client open streams="
+                    + clientOpen.get() + "; " + server);
+            clientOpen.decrementAndGet();
         }
 
         static void report() {
@@ -341,6 +369,17 @@ public class DrainTest {
             sb.append("\n  samples with the server at 128 active streams: ").append(atLimit)
                     .append(", of which with bytes pending in the outbound buffer: ")
                     .append(atLimitWithPending).append(", not writable: ").append(atLimitWritableFalse);
+            int rd = Math.min(reads, R), full = 0, fullPending = 0, hist[] = new int[4];
+            for (int i = 0; i < rd; i++) {
+                if (readActive[i] >= 128) {
+                    full++;
+                    if (readPending[i] > 0) {
+                        fullPending++;
+                    }
+                }
+            }
+            sb.append("\n  socket reads: ").append(rd).append(", reads that found 128 active streams: ").append(full)
+                    .append(", of which with bytes pending in the outbound buffer: ").append(fullPending);
             System.out.println(sb);
         }
     }
@@ -367,6 +406,24 @@ public class DrainTest {
                 return;
             }
             io.netty.handler.codec.http2.Http2Connection connection = handler.connection();
+            int myEpoch = Trace.epoch;
+            String codecName = channel.pipeline().context(handler).name();
+            channel.pipeline().addBefore(codecName, "drain-read-tracer", new io.netty.channel.ChannelInboundHandlerAdapter() {
+                @Override
+                public void channelRead(io.netty.channel.ChannelHandlerContext ctx, Object msg) throws Exception {
+                    int i = Trace.reads;
+                    if (myEpoch == Trace.epoch && i < Trace.R) {
+                        io.netty.channel.ChannelOutboundBuffer out = channel.unsafe().outboundBuffer();
+                        Trace.readTime[i] = System.nanoTime();
+                        Trace.readActive[i] = connection.numActiveStreams();
+                        Trace.readEntries[i] = out == null ? -1 : out.size();
+                        Trace.readPending[i] = out == null ? -1 : out.totalPendingWriteBytes();
+                        Trace.readBytes[i] = msg instanceof io.netty.buffer.ByteBuf b ? b.readableBytes() : -1;
+                        Trace.reads = i + 1;
+                    }
+                    super.channelRead(ctx, msg);
+                }
+            });
             connection.addListener(new io.netty.handler.codec.http2.Http2ConnectionAdapter() {
                 @Override
                 public void onStreamClosed(io.netty.handler.codec.http2.Http2Stream stream) {
@@ -378,7 +435,7 @@ public class DrainTest {
             });
             channel.eventLoop().scheduleAtFixedRate(() -> {
                 int i = Trace.samples;
-                if (i < Trace.S) {
+                if (myEpoch == Trace.epoch && i < Trace.S) {
                     io.netty.channel.ChannelOutboundBuffer out = channel.unsafe().outboundBuffer();
                     Trace.sampleTime[i] = System.nanoTime();
                     Trace.sampleActive[i] = connection.numActiveStreams();
