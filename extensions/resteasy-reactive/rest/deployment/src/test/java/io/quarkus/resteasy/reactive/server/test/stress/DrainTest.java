@@ -59,7 +59,8 @@ public class DrainTest {
     @RegisterExtension
     static QuarkusExtensionTest test = new QuarkusExtensionTest()
             .setArchiveProducer(() -> ShrinkWrap.create(JavaArchive.class)
-                    .addClasses(MyEndpoint.class, BytesData.class, Data.class, DataBodyWriter.class)
+                    .addClasses(MyEndpoint.class, BytesData.class, Data.class, DataBodyWriter.class, StreamTracer.class,
+                            Trace.class)
                     .addAsResource("server-keystore.jks"))
             .overrideConfigKey("quarkus.http.ssl.certificate.key-store-file", "server-keystore.jks")
             .overrideConfigKey("quarkus.http.ssl.certificate.key-store-password", "secret");
@@ -95,7 +96,17 @@ public class DrainTest {
     private void runTest(String path, HttpClientOptions options) throws Exception {
         int num = 10_000;
         Vertx vertx = Vertx.vertx();
-        HttpClient client = vertx.createHttpClient(options, new PoolOptions().setHttp1MaxSize(64));
+        Trace.reset();
+        HttpClient client = vertx.httpClientBuilder().with(options).with(new PoolOptions().setHttp1MaxSize(64))
+                .withConnectHandler(connection -> {
+                    try {
+                        connection.remoteSettingsHandler(settings -> Trace.settingsReceived());
+                        Trace.connected(Long.parseLong(connection.remoteSettings().toString()
+                                .replaceAll("(?s).*maxConcurrentStreams\\D*(\\d+).*", "$1")));
+                    } catch (UnsupportedOperationException e) {
+                        // HTTP/1.x
+                    }
+                }).build();
         try {
             CountDownLatch latch = new CountDownLatch(num);
             AtomicLong sum = new AtomicLong();
@@ -125,6 +136,7 @@ public class DrainTest {
             if (failure.get() != null) {
                 Assertions.fail("Request failed", failure.get());
             }
+            Trace.report();
             Assertions.assertThat(sum.get()).isEqualTo(1_000_000_000L);
             if (refused.get() > 0) {
                 System.out.println("DrainTest: " + refused.get() + " refused streams were retried");
@@ -141,17 +153,30 @@ public class DrainTest {
      * stream.
      */
     private static Future<Long> sendRequest(HttpClient client, String path, AtomicInteger refused) {
+        long[] opened = new long[2];
+        HttpClientRequest[] req = new HttpClientRequest[1];
         return client.request(HttpMethod.GET, path)
-                .compose(HttpClientRequest::send)
+                .compose(request -> {
+                    opened[0] = System.nanoTime();
+                    req[0] = request;
+                    Trace.clientOpened();
+                    return request.send();
+                })
                 .compose(resp -> {
                     Promise<Long> promise = Promise.promise();
                     AtomicLong bodyLength = new AtomicLong();
                     resp.handler(buffer -> bodyLength.addAndGet(buffer.length()));
-                    resp.endHandler(v -> promise.complete(bodyLength.get()));
+                    resp.endHandler(v -> {
+                        Trace.clientEnded(req[0].streamId());
+                        promise.complete(bodyLength.get());
+                    });
                     resp.exceptionHandler(promise::fail);
                     return promise.future();
                 })
                 .recover(err -> {
+                    if (err instanceof StreamResetException reset && reset.getCode() == REFUSED_STREAM) {
+                        Trace.refused(opened[0], req[0] == null ? -1 : req[0].streamId());
+                    }
                     if (err instanceof StreamResetException reset && reset.getCode() == REFUSED_STREAM
                             && refused.incrementAndGet() <= MAX_REFUSED_RETRIES) {
                         return sendRequest(client, path, refused);
@@ -189,6 +214,182 @@ public class DrainTest {
     }
 
     private static final Data DATA = new BytesData(new byte[100_000]);
+
+    /**
+     * TEMPORARY investigation: client and server are in the same JVM, so System.nanoTime() can be compared.
+     */
+    public static class Trace {
+        static final int N = 40_000;
+        static final java.util.concurrent.atomic.AtomicLongArray clientEnd = new java.util.concurrent.atomic.AtomicLongArray(N);
+        static final java.util.concurrent.atomic.AtomicLongArray serverClosed = new java.util.concurrent.atomic.AtomicLongArray(
+                N);
+        static final java.util.concurrent.atomic.AtomicLongArray serverActive = new java.util.concurrent.atomic.AtomicLongArray(
+                N);
+        static final AtomicInteger clientOpen = new AtomicInteger();
+        static volatile long settingsAt;
+        static volatile long connectedAt;
+        static volatile long connectedLimit;
+        static final java.util.concurrent.ConcurrentLinkedQueue<String> refusals = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        static final AtomicInteger refusalCount = new AtomicInteger();
+        // samples of the server connection, taken on its event loop every millisecond
+        static final int S = 400_000;
+        static final long[] sampleTime = new long[S];
+        static final int[] sampleActive = new int[S];
+        static final int[] sampleEntries = new int[S];
+        static final long[] samplePending = new long[S];
+        static final boolean[] sampleWritable = new boolean[S];
+        static volatile int samples;
+
+        static void reset() {
+            for (int i = 0; i < N; i++) {
+                clientEnd.set(i, 0);
+                serverClosed.set(i, 0);
+                serverActive.set(i, 0);
+            }
+            clientOpen.set(0);
+            settingsAt = 0;
+            connectedAt = System.nanoTime();
+            refusals.clear();
+            refusalCount.set(0);
+            samples = 0;
+        }
+
+        static void connected(long limitAtConnect) {
+            connectedAt = System.nanoTime();
+            connectedLimit = limitAtConnect;
+        }
+
+        static void settingsReceived() {
+            if (settingsAt == 0) {
+                settingsAt = System.nanoTime();
+            }
+        }
+
+        static void clientOpened() {
+            clientOpen.incrementAndGet();
+        }
+
+        static void clientEnded(long streamId) {
+            clientOpen.decrementAndGet();
+            if (streamId > 0 && streamId / 2 < N) {
+                clientEnd.set((int) (streamId / 2), System.nanoTime());
+            }
+        }
+
+        static void refused(long openedAt, long streamId) {
+            long now = System.nanoTime();
+            int n = refusalCount.incrementAndGet();
+            if (n > 40) {
+                return;
+            }
+            int idx = -1;
+            for (int i = Math.min(samples, S) - 1; i >= 0; i--) {
+                if (sampleTime[i] <= now) {
+                    idx = i;
+                    break;
+                }
+            }
+            String server = idx < 0 ? "no sample"
+                    : "server sample " + (now - sampleTime[idx]) / 1000 + "us before: active=" + sampleActive[idx]
+                            + " outboundEntries=" + sampleEntries[idx] + " pendingBytes=" + samplePending[idx]
+                            + " writable=" + sampleWritable[idx];
+            refusals.add("refused stream " + streamId + " (client opened it " + (now - openedAt) / 1000
+                    + "us earlier, " + (openedAt - connectedAt) / 1_000_000 + " ms after connect, settings received "
+                    + (settingsAt == 0 ? "NOT YET" : ((openedAt - settingsAt) / 1_000_000 + " ms before it was opened"))
+                    + "): client open streams=" + clientOpen.get() + "; " + server);
+        }
+
+        static void report() {
+            StringBuilder sb = new StringBuilder("DrainTest trace: refusals=" + refusalCount.get()
+                    + ", limit announced at connect=" + connectedLimit + ", samples=" + samples);
+            refusals.forEach(r -> sb.append("\n  ").append(r));
+            // how long after the client got the end of the response the server released the slot
+            int late = 0, total = 0;
+            long max = 0;
+            long[] lags = new long[N];
+            for (int i = 0; i < N; i++) {
+                long c = clientEnd.get(i), s = serverClosed.get(i);
+                if (c != 0 && s != 0) {
+                    total++;
+                    long lag = s - c;
+                    if (lag > 0) {
+                        lags[late++] = lag;
+                        max = Math.max(max, lag);
+                    }
+                }
+            }
+            java.util.Arrays.sort(lags, 0, late);
+            sb.append("\n  streams whose slot was released after the client had the whole response: ").append(late)
+                    .append(" of ").append(total);
+            if (late > 0) {
+                sb.append(" (median ").append(lags[late / 2] / 1000).append("us, p99 ").append(lags[(int) (late * 0.99)] / 1000)
+                        .append("us, max ").append(max / 1000).append("us)");
+            }
+            // outbound buffer when the server is at the limit
+            int atLimit = 0, atLimitWithPending = 0, atLimitWritableFalse = 0;
+            for (int i = 0; i < Math.min(samples, S); i++) {
+                if (sampleActive[i] >= 128) {
+                    atLimit++;
+                    if (samplePending[i] > 0) {
+                        atLimitWithPending++;
+                    }
+                    if (!sampleWritable[i]) {
+                        atLimitWritableFalse++;
+                    }
+                }
+            }
+            sb.append("\n  samples with the server at 128 active streams: ").append(atLimit)
+                    .append(", of which with bytes pending in the outbound buffer: ")
+                    .append(atLimitWithPending).append(", not writable: ").append(atLimitWritableFalse);
+            System.out.println(sb);
+        }
+    }
+
+    @ApplicationScoped
+    public static class StreamTracer {
+
+        private final java.util.Set<Object> traced = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+        public void init(@jakarta.enterprise.event.Observes io.vertx.ext.web.Router router) {
+            router.route().order(-1000).handler(ctx -> {
+                io.vertx.core.http.HttpConnection connection = ctx.request().connection();
+                if (connection instanceof io.vertx.core.net.impl.ConnectionBase base && traced.add(base)) {
+                    trace(base.channel());
+                }
+                ctx.next();
+            });
+        }
+
+        private void trace(io.netty.channel.Channel channel) {
+            io.netty.handler.codec.http2.Http2ConnectionHandler handler = channel.pipeline()
+                    .get(io.netty.handler.codec.http2.Http2ConnectionHandler.class);
+            if (handler == null) {
+                return;
+            }
+            io.netty.handler.codec.http2.Http2Connection connection = handler.connection();
+            connection.addListener(new io.netty.handler.codec.http2.Http2ConnectionAdapter() {
+                @Override
+                public void onStreamClosed(io.netty.handler.codec.http2.Http2Stream stream) {
+                    int id = stream.id();
+                    if (id / 2 < Trace.N) {
+                        Trace.serverClosed.set(id / 2, System.nanoTime());
+                    }
+                }
+            });
+            channel.eventLoop().scheduleAtFixedRate(() -> {
+                int i = Trace.samples;
+                if (i < Trace.S) {
+                    io.netty.channel.ChannelOutboundBuffer out = channel.unsafe().outboundBuffer();
+                    Trace.sampleTime[i] = System.nanoTime();
+                    Trace.sampleActive[i] = connection.numActiveStreams();
+                    Trace.sampleEntries[i] = out == null ? -1 : out.size();
+                    Trace.samplePending[i] = out == null ? -1 : out.totalPendingWriteBytes();
+                    Trace.sampleWritable[i] = channel.isWritable();
+                    Trace.samples = i + 1;
+                }
+            }, 1, 1, TimeUnit.MILLISECONDS);
+        }
+    }
 
     @Path("/test")
     public static class MyEndpoint {

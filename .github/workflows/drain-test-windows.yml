@@ -46,9 +46,9 @@ jobs:
       matrix:
         # client: the implementation of the HTTP/2 client (drain.mux); cap: maximum requests in flight (drain.cap, 0 = none)
         include:
-          # the final DrainTest (retries the refused streams, one context), not capped; maxretries is the limit of retries
-          - { name: 'final test, uncapped', variant: main, mux: 'false', cap: '0', tls: 'true', trace: 'false', sndbuf: '', maxretries: '500' }
-          - { name: 'final test, uncapped, no retry allowed', variant: main, mux: 'false', cap: '0', tls: 'true', trace: 'false', sndbuf: '', maxretries: '0' }
+          # the final DrainTest with the tracing of the streams (retries allowed), to find why the server refuses streams
+          - { name: 'trace, default send buffer', variant: main, mux: 'false', cap: '0', tls: 'true', trace: 'false', sndbuf: '', maxretries: '500' }
+          - { name: 'trace, send buffer 4MB', variant: main, mux: 'false', cap: '0', tls: 'true', trace: 'false', sndbuf: '4194304', maxretries: '500' }
     steps:
       - name: Support longpaths on Windows
         working-directory: .
@@ -91,7 +91,7 @@ jobs:
           failures=0
           for i in $(seq 1 "$repeat"); do
             echo "::group::DrainTest run $i/$repeat"
-            if mvn $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Ddrain.mux=${{ matrix.mux }} -Ddrain.cap=${{ matrix.cap }} -Ddrain.tls=${{ matrix.tls || 'true' }} -Ddrain.trace=${{ matrix.trace || 'true' }} -Ddrain.sndbuf=${{ matrix.sndbuf }} -Ddrain.read=${{ matrix.read || 'body' }} -Ddrain.ctx=${{ matrix.ctx || 'false' }} -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
+            if mvn $TEST_ARGS -pl $MODULE test -Dtest=DrainTest -Ddrain.mux=${{ matrix.mux }} -Ddrain.cap=${{ matrix.cap }} -Ddrain.tls=${{ matrix.tls || 'true' }} -Ddrain.trace=${{ matrix.trace || 'true' }} ${{ matrix.sndbuf && format('-Dquarkus.http.send-buffer-size={0}', matrix.sndbuf) || '' }} -Ddrain.read=${{ matrix.read || 'body' }} -Ddrain.ctx=${{ matrix.ctx || 'false' }} -Dsurefire.failIfNoSpecifiedTests=false > "../drain-logs/run-$i.log" 2>&1; then
               echo "run $i: PASSED"
             else
               echo "run $i: FAILED"
