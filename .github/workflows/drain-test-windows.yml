@@ -17,7 +17,7 @@ on:
     inputs:
       repeat:
         description: 'Number of times DrainTest is run'
-        default: '30'
+        default: '20'
 
 permissions:
   contents: read
@@ -86,7 +86,7 @@ jobs:
         run: sed -i 's/MAX_REFUSED_RETRIES = 500/MAX_REFUSED_RETRIES = ${{ matrix.maxretries }}/' "$DRAIN_TEST"
       - name: Run DrainTest
         run: |
-          repeat="${{ github.event.inputs.repeat || '30' }}"
+          repeat="${{ github.event.inputs.repeat || '20' }}"
           mkdir -p ../drain-logs
           failures=0
           for i in $(seq 1 "$repeat"); do

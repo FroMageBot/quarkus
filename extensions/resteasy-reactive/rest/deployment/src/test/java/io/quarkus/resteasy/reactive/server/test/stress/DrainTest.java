@@ -253,6 +253,8 @@ public class DrainTest {
         static final long[] cipherIssued = new long[C];
         static final long[] cipherDone = new long[C];
         static final int[] cipherSize = new int[C];
+        // 1 if the write was completed by a retry of the flush (the socket had not accepted all of it the first time)
+        static final byte[] cipherRetry = new byte[C];
         static volatile int ciphers;
 
         static void reset() {
@@ -334,6 +336,27 @@ public class DrainTest {
             clientOpen.decrementAndGet();
         }
 
+        // true if the stack shows that flush0 was called by the selector (writable event) or by the flush task of Netty,
+        // and not by a flush that was requested by a handler
+        static boolean isRetryFlush() {
+            return StackWalker.getInstance().walk(fr -> {
+                java.util.List<StackWalker.StackFrame> frames = fr.limit(40).toList();
+                int i = 0;
+                while (i < frames.size() && !frames.get(i).getMethodName().equals("flush0")) {
+                    i++;
+                }
+                while (i < frames.size() && frames.get(i).getMethodName().equals("flush0")) {
+                    i++;
+                }
+                if (i >= frames.size()) {
+                    return false;
+                }
+                StackWalker.StackFrame caller = frames.get(i);
+                return caller.getMethodName().equals("forceFlush")
+                        || caller.getClassName().endsWith("AbstractNioByteChannel$1");
+            });
+        }
+
         // which write released each stream that was released after the client had received its whole response
         static void reportCiphers(StringBuilder sb) {
             int n = Math.min(ciphers, C);
@@ -368,7 +391,10 @@ public class DrainTest {
                 cipherOf[id] = best;
                 perCipher[best]++;
             }
-            int late = 0, inFlight = 0, tied = 0, shared = 0;
+            int late = 0, inFlight = 0, tied = 0, shared = 0, lateRetry = 0, allRetry = 0;
+            for (int i = 0; i < n; i++) {
+                allRetry += cipherRetry[i];
+            }
             java.util.ArrayList<Integer> sharing = new java.util.ArrayList<>();
             java.util.ArrayList<Integer> sizes = new java.util.ArrayList<>();
             java.util.ArrayList<Long> gaps = new java.util.ArrayList<>();
@@ -380,6 +406,7 @@ public class DrainTest {
                 }
                 late++;
                 int j = cipherOf[id];
+                lateRetry += cipherRetry[j];
                 long gap = Math.abs(closed - cipherDone[j]);
                 gaps.add(gap);
                 if (gap < 200_000L) {
@@ -401,7 +428,11 @@ public class DrainTest {
                     .append(tied).append(" were closed within 200us of the completion of a socket write; ")
                     .append(inFlight)
                     .append(" were in a write that had been handed to the socket before the client finished the stream and that completed after; ")
-                    .append(shared).append(" shared that write with at least one other stream");
+                    .append(shared).append(" shared that write with at least one other stream")
+                    .append("\n  writes completed by a retry of the flush (partial write): ").append(allRetry).append(" of ")
+                    .append(n)
+                    .append(" writes; ").append(lateRetry).append(" of the ").append(late)
+                    .append(" late streams were released by such a write");
             if (!sharing.isEmpty()) {
                 java.util.Collections.sort(sharing);
                 java.util.Collections.sort(sizes);
@@ -528,7 +559,12 @@ public class DrainTest {
                                     Trace.cipherIssued[i] = System.nanoTime();
                                     Trace.cipherSize[i] = b.readableBytes();
                                     // the writes complete in the order they were issued
-                                    promise.addListener(f -> Trace.cipherDone[i] = System.nanoTime());
+                                    promise.addListener(f -> {
+                                        Trace.cipherDone[i] = System.nanoTime();
+                                        // completed by the selector (writable event) or by the flush task that Netty
+                                        // schedules after a partial write, as opposed to by the flush that issued it
+                                        Trace.cipherRetry[i] = (byte) (Trace.isRetryFlush() ? 1 : 0);
+                                    });
                                 }
                                 super.write(ctx, msg, promise);
                             }
