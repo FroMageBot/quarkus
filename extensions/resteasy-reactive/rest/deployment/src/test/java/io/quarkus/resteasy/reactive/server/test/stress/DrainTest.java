@@ -248,10 +248,17 @@ public class DrainTest {
         static final long[] readPending = new long[R];
         static final int[] readBytes = new int[R];
         static volatile int reads;
+        // one record per write to the socket of the server (the encrypted buffers produced by the TLS handler)
+        static final int C = 600_000;
+        static final long[] cipherIssued = new long[C];
+        static final long[] cipherDone = new long[C];
+        static final int[] cipherSize = new int[C];
+        static volatile int ciphers;
 
         static void reset() {
             epoch++;
             reads = 0;
+            ciphers = 0;
             for (int i = 0; i < N; i++) {
                 clientEnd.set(i, 0);
                 serverClosed.set(i, 0);
@@ -327,6 +334,89 @@ public class DrainTest {
             clientOpen.decrementAndGet();
         }
 
+        // which write released each stream that was released after the client had received its whole response
+        static void reportCiphers(StringBuilder sb) {
+            int n = Math.min(ciphers, C);
+            if (n == 0) {
+                return;
+            }
+            int[] perCipher = new int[n];
+            int[] cipherOf = new int[N];
+            java.util.Arrays.fill(cipherOf, -1);
+            long maxGap = 0;
+            int closedStreams = 0;
+            for (int id = 0; id < N; id++) {
+                long closed = serverClosed.get(id);
+                if (closed == 0) {
+                    continue;
+                }
+                closedStreams++;
+                // the write that completed closest to the moment the stream was closed
+                int lo = 0, hi = n - 1;
+                while (lo < hi) {
+                    int mid = (lo + hi) >>> 1;
+                    if (cipherDone[mid] < closed) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                int best = lo;
+                if (lo > 0 && Math.abs(cipherDone[lo - 1] - closed) < Math.abs(cipherDone[lo] - closed)) {
+                    best = lo - 1;
+                }
+                cipherOf[id] = best;
+                perCipher[best]++;
+            }
+            int late = 0, inFlight = 0, tied = 0, shared = 0;
+            java.util.ArrayList<Integer> sharing = new java.util.ArrayList<>();
+            java.util.ArrayList<Integer> sizes = new java.util.ArrayList<>();
+            java.util.ArrayList<Long> gaps = new java.util.ArrayList<>();
+            java.util.ArrayList<Long> inFlightFor = new java.util.ArrayList<>();
+            for (int id = 0; id < N; id++) {
+                long ce = clientEnd.get(id), closed = serverClosed.get(id);
+                if (ce == 0 || closed == 0 || closed <= ce || cipherOf[id] < 0) {
+                    continue;
+                }
+                late++;
+                int j = cipherOf[id];
+                long gap = Math.abs(closed - cipherDone[j]);
+                gaps.add(gap);
+                if (gap < 200_000L) {
+                    tied++;
+                }
+                // the write was handed to the socket before the client finished the stream, and was not complete yet
+                if (cipherIssued[j] < ce && cipherDone[j] > ce) {
+                    inFlight++;
+                    inFlightFor.add(cipherDone[j] - ce);
+                }
+                sharing.add(perCipher[j]);
+                sizes.add(cipherSize[j]);
+                if (perCipher[j] > 1) {
+                    shared++;
+                }
+            }
+            sb.append("\n  encrypted writes to the socket: ").append(n).append(", streams closed: ").append(closedStreams)
+                    .append("\n  of the ").append(late).append(" streams released after the client had the whole response: ")
+                    .append(tied).append(" were closed within 200us of the completion of a socket write; ")
+                    .append(inFlight)
+                    .append(" were in a write that had been handed to the socket before the client finished the stream and that completed after; ")
+                    .append(shared).append(" shared that write with at least one other stream");
+            if (!sharing.isEmpty()) {
+                java.util.Collections.sort(sharing);
+                java.util.Collections.sort(sizes);
+                java.util.Collections.sort(inFlightFor);
+                sb.append("\n  streams released by the same write: median ").append(sharing.get(sharing.size() / 2))
+                        .append(", max ")
+                        .append(sharing.get(sharing.size() - 1)).append("; size of that write: median ")
+                        .append(sizes.get(sizes.size() / 2)).append(" bytes, max ").append(sizes.get(sizes.size() - 1));
+                if (!inFlightFor.isEmpty()) {
+                    sb.append("; in the socket for a further ").append(inFlightFor.get(inFlightFor.size() / 2) / 1000)
+                            .append("us (median) after the client had finished");
+                }
+            }
+        }
+
         static void report() {
             StringBuilder sb = new StringBuilder("DrainTest trace: refusals=" + refusalCount.get()
                     + ", limit announced at connect=" + connectedLimit + ", samples=" + samples);
@@ -369,6 +459,7 @@ public class DrainTest {
             sb.append("\n  samples with the server at 128 active streams: ").append(atLimit)
                     .append(", of which with bytes pending in the outbound buffer: ")
                     .append(atLimitWithPending).append(", not writable: ").append(atLimitWritableFalse);
+            reportCiphers(sb);
             int rd = Math.min(reads, R), full = 0, fullPending = 0, hist[] = new int[4];
             for (int i = 0; i < rd; i++) {
                 if (readActive[i] >= 128) {
@@ -424,6 +515,25 @@ public class DrainTest {
                     super.channelRead(ctx, msg);
                 }
             });
+            io.netty.handler.ssl.SslHandler ssl = channel.pipeline().get(io.netty.handler.ssl.SslHandler.class);
+            if (ssl != null) {
+                channel.pipeline().addBefore(channel.pipeline().context(ssl).name(), "drain-cipher-tracer",
+                        new io.netty.channel.ChannelOutboundHandlerAdapter() {
+                            @Override
+                            public void write(io.netty.channel.ChannelHandlerContext ctx, Object msg,
+                                    io.netty.channel.ChannelPromise promise) throws Exception {
+                                if (myEpoch == Trace.epoch && msg instanceof io.netty.buffer.ByteBuf b
+                                        && Trace.ciphers < Trace.C) {
+                                    int i = Trace.ciphers++;
+                                    Trace.cipherIssued[i] = System.nanoTime();
+                                    Trace.cipherSize[i] = b.readableBytes();
+                                    // the writes complete in the order they were issued
+                                    promise.addListener(f -> Trace.cipherDone[i] = System.nanoTime());
+                                }
+                                super.write(ctx, msg, promise);
+                            }
+                        });
+            }
             connection.addListener(new io.netty.handler.codec.http2.Http2ConnectionAdapter() {
                 @Override
                 public void onStreamClosed(io.netty.handler.codec.http2.Http2Stream stream) {
